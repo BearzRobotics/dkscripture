@@ -37,6 +37,8 @@ pub fn build(b: *std.Build) void {
     // The finished quote database is built into the program, so nothing has to
     // be downloaded. `dkscripture fetch` can still rebuild it from newer sources.
     root.addAnonymousImport("quotes.tsv", .{ .root_source_file = b.path("data/quotes.tsv") });
+    // Which words are printed in red (see parse.zig).
+    root.addAnonymousImport("words_of_christ.tsv", .{ .root_source_file = b.path("data/words_of_christ.tsv") });
     const exe = b.addExecutable(.{
         .name = "dkscripture",
         .root_module = root,
@@ -44,14 +46,15 @@ pub fn build(b: *std.Build) void {
     const install_exe = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&install_exe.step);
 
-    // After installing, add the login hook to ~/.bashrc (once) and print setup
-    // notes for PATH and other shells. POSIX sh only; skipped on Windows.
+    // Opt-in: `zig build install-hook` installs, then adds the login hook to
+    // ~/.bashrc (once) and prints setup notes for PATH and other shells. No
+    // other step touches the home directory. POSIX sh only; not on Windows.
     if (b.graph.host.result.os.tag != .windows) {
         const notice = b.addSystemCommand(&.{ "sh", "-c", notice_sh });
         notice.has_side_effects = true;
         notice.stdio = .inherit;
-        notice.step.dependOn(&install_exe.step);
-        b.getInstallStep().dependOn(&notice.step);
+        notice.step.dependOn(b.getInstallStep());
+        b.step("install-hook", "Install and add the login hook to ~/.bashrc").dependOn(&notice.step);
     }
 
     const run_cmd = b.addRunArtifact(exe);
@@ -59,5 +62,53 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run dkscripture").dependOn(&run_cmd.step);
 
     const tests = b.addTest(.{ .root_module = exe.root_module });
-    b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run unit and command-line tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    const test_options = b.addOptions();
+    test_options.addOption(bool, "known_bugs", b.option(bool, "known-bugs", "Also run the tests that known bugs still fail") orelse false);
+    root.addOptions("test_options", test_options);
+
+    addCliTests(b, exe, test_step);
+}
+
+/// Run the built program. It never sees the real HOME or data directory, and
+/// this does not install anything.
+fn cli(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Step, args: []const []const u8, code: u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(exe);
+    run.addArgs(args);
+    run.setEnvironmentVariable("HOME", "/dev/null/dkscripture-test");
+    // Cannot be created, so the built-in database is used and nothing is written.
+    run.setEnvironmentVariable("XDG_DATA_HOME", "/dev/null/dkscripture-test");
+    run.expectExitCode(code);
+    step.dependOn(&run.step);
+    return run;
+}
+
+fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Step) void {
+    cli(b, exe, step, &.{"help"}, 0).expectStdOutMatch("fetch --latin");
+    cli(b, exe, step, &.{"where"}, 0).expectStdOutEqual("/dev/null/dkscripture-test/dkscripture\n");
+    cli(b, exe, step, &.{"topics"}, 0).expectStdOutMatch("Mercy");
+    cli(b, exe, step, &.{"bogus"}, 2).expectStdOutMatch("unknown argument 'bogus'");
+    cli(b, exe, step, &.{"-t"}, 2).expectStdOutMatch("-t needs a topic");
+    cli(b, exe, step, &.{ "-t", "nonsense" }, 2).expectStdOutMatch("unknown topic 'nonsense'");
+    // A mistyped option must stop before anything is downloaded.
+    cli(b, exe, step, &.{ "fetch", "--latn" }, 2).expectStdOutMatch("unknown fetch option '--latn'");
+
+    cli(b, exe, step, &.{"--no-color"}, 0).expectStdOutMatch("\u{2014} ");
+    const one = cli(b, exe, step, &.{ "dr", "--no-color", "-t", "mercy" }, 0);
+    one.expectStdOutMatch("\u{271D} Mercy");
+    one.expectStdOutMatch("(Douay-Rheims)");
+    const all = cli(b, exe, step, &.{ "all", "--no-color", "--topic", "mercy" }, 0);
+    all.expectStdOutMatch("(Douay-Rheims)");
+    all.expectStdOutMatch("Catechism of the Council of Trent");
+    // The CCC is not built in, so asking for it says how to get it.
+    const hint = "No Catechism of the Catholic Church quotes yet. To get them, run: dkscripture fetch";
+    all.expectStdOutMatch(hint);
+    const mixed = cli(b, exe, step, &.{ "dr", "ccc", "--no-color" }, 0);
+    mixed.expectStdOutMatch("(Douay-Rheims)");
+    mixed.expectStdOutMatch(hint);
+    cli(b, exe, step, &.{"ccc"}, 1).expectStdOutMatch(hint);
+    cli(b, exe, step, &.{"topics"}, 0).expectStdOutMatch(hint);
+    cli(b, exe, step, &.{ "dr", "--color" }, 0).expectStdOutMatch("\x1b[");
 }

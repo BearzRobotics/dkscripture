@@ -3,6 +3,8 @@ const Io = std.Io;
 const Dir = std.Io.Dir;
 const parse = @import("parse.zig");
 const db = @import("db.zig");
+const latin = @import("latin.zig");
+const downloader = @import("download.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -16,20 +18,47 @@ const Source = struct {
     kind: enum { dr, trent, ccc, custom },
     /// Relative chance of being picked when no source is named.
     weight: usize = 1,
+    /// `build` refuses to save a database with fewer quotes than this from
+    /// the source: the download or the text is then incomplete or wrong.
+    min_kept: usize = 0,
 };
 
 const sources = [_]Source{
-    .{ .id = "dr", .name = "Douay-Rheims Bible", .kind = .dr, .weight = 2 },
-    .{ .id = "trent", .name = "Catechism of the Council of Trent", .kind = .trent },
-    .{ .id = "ccc", .name = "Catechism of the Catholic Church", .kind = .ccc },
+    .{ .id = "dr", .name = "Douay-Rheims Bible", .kind = .dr, .weight = 2, .min_kept = 9600 },
+    .{ .id = "trent", .name = "Catechism of the Council of Trent", .kind = .trent, .min_kept = 190 },
+    .{ .id = "ccc", .name = "Catechism of the Catholic Church", .kind = .ccc, .min_kept = 1750 },
     // .{ .id = "fathers", .name = "Church Fathers", .kind = .custom },
     // .{ .id = "saints", .name = "Saints", .kind = .custom },
+};
+
+/// What the sources must yield before `build` saves anything.
+const Requirements = struct {
+    /// Quotes kept from each source, in the order of `sources`.
+    quotes: [sources.len]usize,
+    bible_books: usize,
+    /// Numbered paragraphs found in the CCC, which has 2865.
+    ccc_paragraphs: usize,
+    /// Require the Bible and Trent files to pass the download checks, which
+    /// catch files cut off late enough to still give enough quotes.
+    whole_files: bool = true,
+};
+
+const required: Requirements = .{
+    .quotes = blk: {
+        var min: [sources.len]usize = undefined;
+        for (sources, &min) |s, *m| m.* = s.min_kept;
+        break :blk min;
+    },
+    .bible_books = 73,
+    .ccc_paragraphs = 2865,
 };
 
 /// The finished database, compiled in (see build.zig).
 const embedded_quotes = @embedFile("quotes.tsv");
 
 const dr_url = "https://www.gutenberg.org/cache/epub/1581/pg1581.txt";
+/// Project Gutenberg's own mirror, for when the main site is unavailable.
+const dr_mirror = "https://gutenberg.pglaf.org/cache/epub/1581/pg1581.txt";
 const trent_url = "https://archive.org/download/catechismofcounc0000cath/catechismofcounc0000cath_djvu.txt";
 const ccc_base = "https://www.vatican.va/archive/ENG0015/";
 
@@ -50,8 +79,11 @@ const usage =
     \\  dkscripture all                one quote from every source, same topic
     \\  dkscripture -t mercy [sources] choose the topic yourself
     \\  dkscripture topics             list topics and how many quotes each has
-    \\  dkscripture fetch [-f]         re-download the source texts and rebuild the
-    \\                                 database (optional: one is built in)
+    \\  dkscripture fetch [-f]         download the source texts and rebuild the
+    \\                                 database. The Bible and Trent are built in;
+    \\                                 the Catechism of the Catholic Church needs this
+    \\  dkscripture fetch --latin [-f] download the Latin source texts only (quotes
+    \\                                 cannot be shown in Latin yet)
     \\  dkscripture build              rebuild the quote database from saved sources
     \\  dkscripture where              show where the data is stored
     \\
@@ -81,12 +113,21 @@ pub fn main(init: std.process.Init) !void {
     } else if (eql(cmd, "where")) {
         try out.print("{s}\n", .{data});
     } else if (eql(cmd, "fetch")) {
-        const force = args.len > 2 and (eql(args[2], "-f") or eql(args[2], "--force"));
+        var bad: []const u8 = "";
+        const opts = parseFetchArgs(args[2..], &bad) catch
+            fail(out, "unknown fetch option '{s}'\n\n{s}", .{ bad, usage });
         try out.flush();
-        try fetch(gpa, io, data, force);
-        try build(gpa, io, data, out);
+        if (opts.latin) {
+            latin.fetch(gpa, io, data, opts.force, CurlRunner{ .gpa = gpa, .io = io }) catch |e|
+                return downloadFailed(out, e);
+            try out.print("Saved to {s}/raw/latin\nQuotes cannot be shown in Latin yet.\n", .{data});
+        } else {
+            fetch(gpa, io, data, opts.force, CurlRunner{ .gpa = gpa, .io = io }) catch |e|
+                return downloadFailed(out, e);
+            try buildCommand(gpa, io, data, out);
+        }
     } else if (eql(cmd, "build")) {
-        try build(gpa, io, data, out);
+        try buildCommand(gpa, io, data, out);
     } else if (eql(cmd, "topics")) {
         try listTopics(gpa, io, data, out);
     } else {
@@ -96,6 +137,36 @@ pub fn main(init: std.process.Init) !void {
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+const FetchOptions = struct { force: bool = false, latin: bool = false };
+
+/// The options after `fetch`. An unknown one is stored in `bad`.
+fn parseFetchArgs(args: []const [:0]const u8, bad: *[]const u8) error{UnknownOption}!FetchOptions {
+    var o: FetchOptions = .{};
+    for (args) |a| {
+        if (eql(a, "-f") or eql(a, "--force")) {
+            o.force = true;
+        } else if (eql(a, "--latin")) {
+            o.latin = true;
+        } else {
+            bad.* = a;
+            return error.UnknownOption;
+        }
+    }
+    return o;
+}
+
+fn downloadFailed(out: *Io.Writer, e: anyerror) anyerror {
+    switch (e) {
+        error.DownloadFailed, error.InvalidDownload => fail(
+            out,
+            "The download is not complete. Nothing damaged was saved and your database was not changed.\n" ++
+                "Run the same command again to get the rest.\n",
+            .{},
+        ),
+        else => return e,
+    }
 }
 
 fn fail(out: *Io.Writer, comptime fmt: []const u8, args: anytype) noreturn {
@@ -130,13 +201,6 @@ fn path(gpa: Allocator, data: []const u8, parts: []const []const u8) ![]u8 {
         try list.appendSlice(gpa, p);
     }
     return list.toOwnedSlice(gpa);
-}
-
-fn fileExists(io: Io, data: []const u8, name: []const u8) bool {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ data, name }) catch return false;
-    Dir.cwd().access(io, p, .{}) catch return false;
-    return true;
 }
 
 fn readAll(gpa: Allocator, io: Io, p: []const u8) ![]u8 {
@@ -175,13 +239,33 @@ fn sourceIndex(id: []const u8) ?usize {
     return null;
 }
 
+fn isCurrentDatabase(body: []const u8) bool {
+    const first = body[0 .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len];
+    return eql(first, db.header);
+}
+
 fn loadDb(gpa: Allocator, io: Io, data: []const u8) !Db {
     const p = try path(gpa, data, &.{"quotes.tsv"});
     defer gpa.free(p);
     // A database the user built with `fetch`/`build` wins; otherwise the one
     // compiled into the program is used.
-    const body = readAll(gpa, io, p) catch try gpa.dupe(u8, embedded_quotes);
+    var from_user = true;
+    var body = readAll(gpa, io, p) catch blk: {
+        from_user = false;
+        break :blk try gpa.dupe(u8, embedded_quotes);
+    };
     errdefer gpa.free(body);
+    // One written by another version would bring back mistakes since fixed.
+    if (from_user and !isCurrentDatabase(body)) {
+        std.log.warn(
+            "not using {s}: it is empty or was made by another version. " ++
+                "Run `dkscripture build` to update it (or `dkscripture fetch` if that asks for sources).",
+            .{p},
+        );
+        const builtin_copy = try gpa.dupe(u8, embedded_quotes);
+        gpa.free(body);
+        body = builtin_copy;
+    }
 
     var list: std.ArrayList(Entry) = .empty;
     errdefer list.deinit(gpa);
@@ -240,6 +324,8 @@ fn saveRecent(gpa: Allocator, io: Io, data: []const u8, old: []const u8, ids: []
     }
     const p = try path(gpa, data, &.{"recent.txt"});
     defer gpa.free(p);
+    // On a fresh install nothing has created the data directory yet.
+    try Dir.cwd().createDirPath(io, data);
     try writeAll(io, p, all.items[start..]);
 }
 
@@ -316,7 +402,15 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
         }
         n_sel = 1;
     }
-    if (n_sel == 0) return firstRunHint(out);
+    // Sources that were asked for but have no quotes yet.
+    var missing: [sources.len]bool = @splat(false);
+    for (&missing, selected, has) |*m, named, present| m.* = (all or named) and !present;
+    if (n_sel == 0) {
+        if (!all and !any_named) return firstRunHint(out);
+        try missingNotes(out, missing);
+        try out.flush();
+        std.process.exit(1);
+    }
 
     const recent = try loadRecent(gpa, io, data);
     defer gpa.free(recent);
@@ -369,7 +463,18 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
         shown[n_shown] = e.id;
         n_shown += 1;
     }
+    try missingNotes(out, missing);
     if (n_shown > 0) saveRecent(gpa, io, data, recent, shown[0..n_shown]) catch {};
+}
+
+/// Say how to get each source that is missing. The Catechism of the Catholic
+/// Church is not built in, so `fetch` is how to get it.
+fn missingNotes(out: *Io.Writer, missing: [sources.len]bool) !void {
+    for (sources, missing) |s, is_missing| {
+        if (!is_missing) continue;
+        const command = if (s.kind == .custom) "build" else "fetch";
+        try out.print("  No {s} quotes yet. To get them, run: dkscripture {s}\n", .{ s.name, command });
+    }
 }
 
 fn hasEnv(init: std.process.Init, key: []const u8) bool {
@@ -465,16 +570,17 @@ fn listTopics(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
         }
         try out.writeAll("\n");
     }
+    var has: [sources.len]bool = @splat(false);
+    for (database.entries) |e| has[e.source] = true;
+    var missing: [sources.len]bool = undefined;
+    for (&missing, has) |*m, present| m.* = !present;
+    try missingNotes(out, missing);
 }
 
 // -------------------------------------------------------------------- fetch
 
-fn curl(gpa: Allocator, io: Io, extra: []const []const u8) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ "curl", "-fsSL", "--retry", "2", "-A", "dkscripture/0.1 (personal local copy)" });
-    try argv.appendSlice(gpa, extra);
-    const res = std.process.run(gpa, io, .{ .argv = argv.items }) catch |e| {
+fn runCurl(gpa: Allocator, io: Io, argv: []const []const u8) !void {
+    const res = std.process.run(gpa, io, .{ .argv = argv }) catch |e| {
         std.debug.print("could not run curl ({s}); is it installed?\n", .{@errorName(e)});
         return e;
     };
@@ -488,108 +594,184 @@ fn curl(gpa: Allocator, io: Io, extra: []const []const u8) !void {
     return error.DownloadFailed;
 }
 
-fn fetch(gpa: Allocator, io: Io, data: []const u8, force: bool) !void {
-    const ccc_dir = try path(gpa, data, &.{ "raw", "ccc" });
-    defer gpa.free(ccc_dir);
-    try Dir.cwd().createDirPath(io, ccc_dir);
+/// How latin.zig runs curl; tests substitute their own.
+const CurlRunner = struct {
+    gpa: Allocator,
+    io: Io,
 
-    const dr_path = try path(gpa, data, &.{ "raw", "douay-rheims.txt" });
-    defer gpa.free(dr_path);
-    const trent_path = try path(gpa, data, &.{ "raw", "trent-mchugh-callan.txt" });
-    defer gpa.free(trent_path);
-
-    if (force or !fileExists(io, data, "raw/douay-rheims.txt")) {
-        std.debug.print("Downloading Douay-Rheims Bible (Project Gutenberg)...\n", .{});
-        try curl(gpa, io, &.{ "-o", dr_path, dr_url });
-    }
-    if (force or !fileExists(io, data, "raw/trent-mchugh-callan.txt")) {
-        std.debug.print("Downloading Catechism of the Council of Trent (archive.org)...\n", .{});
-        try curl(gpa, io, &.{ "-o", trent_path, trent_url });
+    pub fn run(r: CurlRunner, argv: []const []const u8) !void {
+        try runCurl(r.gpa, r.io, argv);
     }
 
-    // CCC: table of contents first, then every page in a single curl run
-    // (one connection, polite to the Vatican server).
-    const index_path = try path(gpa, data, &.{ "raw", "ccc", "_INDEX.HTM" });
-    defer gpa.free(index_path);
-    if (force or !fileExists(io, data, "raw/ccc/_INDEX.HTM")) {
-        try curl(gpa, io, &.{ "-o", index_path, ccc_base ++ "_INDEX.HTM" });
+    pub fn note(_: CurlRunner, message: []const u8) void {
+        std.debug.print("{s}", .{message});
     }
-    const index = try readAll(gpa, io, index_path);
-    defer gpa.free(index);
-    const names = try parse.cccPageNames(gpa, index);
-    defer gpa.free(names);
+};
 
+// Checks that each download is the whole of the expected file.
+
+fn isDouayRheims(body: []const u8) bool {
+    return body.len >= 5_000_000 and
+        std.mem.indexOf(u8, body, "*** END OF THE PROJECT GUTENBERG EBOOK") != null and
+        parse.bookCount(body) == required.bible_books;
+}
+
+fn isTrent(body: []const u8) bool {
+    return body.len >= 1_300_000 and !downloader.startsLikeMarkup(body) and
+        std.mem.indexOf(u8, body, "CATECHISM") != null;
+}
+
+/// The real table of contents links 374 pages.
+const min_ccc_pages = 370;
+
+fn isCccIndex(body: []const u8) bool {
+    if (!downloader.isWholeHtml(body)) return false;
+    // Page names are short and distinct, so counting needs little memory.
+    var buf: [64 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const names = parse.cccPageNames(fba.allocator(), body) catch return false;
+    return names.len >= min_ccc_pages;
+}
+
+fn isCccPage(body: []const u8) bool {
+    return downloader.isWholeHtml(body) and std.mem.indexOf(u8, body, "__P") != null;
+}
+
+fn fetch(gpa: Allocator, io: Io, data: []const u8, force: bool, runner: anytype) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var args: std.ArrayList([]const u8) = .empty;
-    defer args.deinit(gpa);
-    var todo: usize = 0;
-    for (names) |name| {
-        const rel = try std.fmt.allocPrint(arena, "raw/ccc/{s}", .{name});
-        if (!force and fileExists(io, data, rel)) continue;
-        try args.append(gpa, try std.fmt.allocPrint(arena, "{s}{s}", .{ ccc_base, name }));
-        try args.append(gpa, "-o");
-        try args.append(gpa, try std.fmt.allocPrint(arena, "{s}/{s}", .{ ccc_dir, name }));
-        todo += 1;
+    const raw = try path(arena, data, &.{"raw"});
+    const ccc_dir = try path(arena, raw, &.{"ccc"});
+    try Dir.cwd().createDirPath(io, ccc_dir);
+
+    runner.note("Douay-Rheims Bible (Project Gutenberg)...\n");
+    _ = try downloader.download(gpa, io, raw, &.{
+        .{ .url = dr_url, .mirror = dr_mirror, .name = "douay-rheims.txt", .check = isDouayRheims },
+    }, force, runner);
+
+    runner.note("Catechism of the Council of Trent (archive.org)...\n");
+    _ = try downloader.download(gpa, io, raw, &.{
+        .{ .url = trent_url, .name = "trent-mchugh-callan.txt", .check = isTrent },
+    }, force, runner);
+
+    // CCC: table of contents first, then every page in a single curl run
+    // (one connection, polite to the Vatican server).
+    runner.note(
+        \\Catechism of the Catholic Church (vatican.va).
+        \\  Copyright Libreria Editrice Vaticana. This download is for your own
+        \\  machine; do not redistribute it without permission.
+        \\
+    );
+    _ = try downloader.download(gpa, io, ccc_dir, &.{
+        .{ .url = ccc_base ++ "_INDEX.HTM", .name = "_INDEX.HTM", .check = isCccIndex },
+    }, force, runner);
+
+    const index = try readAll(arena, io, try path(arena, ccc_dir, &.{"_INDEX.HTM"}));
+    const names = try parse.cccPageNames(arena, index);
+    const pages = try arena.alloc(downloader.Item, names.len);
+    for (names, pages) |name, *page| {
+        page.* = .{ .url = try std.fmt.allocPrint(arena, "{s}{s}", .{ ccc_base, name }), .name = name, .check = isCccPage };
     }
-    if (todo > 0) {
-        std.debug.print("Downloading Catechism of the Catholic Church ({d} pages from vatican.va)...\n", .{todo});
-        try curl(gpa, io, args.items);
-    }
+    _ = try downloader.download(gpa, io, ccc_dir, pages, force, runner);
 }
 
 // -------------------------------------------------------------------- build
 
+fn buildCommand(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
+    build(gpa, io, data, out, required) catch |e| switch (e) {
+        error.IncompleteBuild => {
+            try out.writeAll(
+                \\The database was not changed. For a damaged or missing download, run
+                \\`dkscripture fetch`; add -f to download everything again.
+                \\
+            );
+            try out.flush();
+            std.process.exit(1);
+        },
+        else => return e,
+    };
+}
+
 /// Extract candidate quotes from every source, tag them by topic and write
-/// the combined database to `quotes.tsv`.
-fn build(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
+/// the combined database to `quotes.tsv`. If any built-in source is missing or
+/// yields less than `need`, nothing is written.
+fn build(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer, need: Requirements) !void {
     const dr_raw = try path(gpa, data, &.{ "raw", "douay-rheims.txt" });
     defer gpa.free(dr_raw);
     const dr_text = readAll(gpa, io, dr_raw) catch {
         try out.writeAll("Sources not downloaded yet. Run `dkscripture fetch` first.\n");
-        return;
+        return error.IncompleteBuild;
     };
     defer gpa.free(dr_text);
+    // First the books, because that gives the clearest message.
+    const books = parse.bookCount(dr_text);
+    if (books < need.bible_books) {
+        try out.print("dr: found {d} of {d} books.\n", .{ books, need.bible_books });
+        return error.IncompleteBuild;
+    }
+    if (need.whole_files and !isDouayRheims(dr_text)) {
+        try out.writeAll("dr: the Bible file is incomplete or is not the Bible.\n");
+        return error.IncompleteBuild;
+    }
 
     var cl = try db.Classifier.init(gpa);
     defer cl.deinit();
     var all: std.ArrayList(u8) = .empty;
     defer all.deinit(gpa);
+    try all.appendSlice(gpa, db.header ++ "\n");
 
-    for (sources) |s| {
+    for (sources, need.quotes) |s, min_kept| {
         const candidates: []u8 = switch (s.kind) {
             .dr => try parse.douayRheims(gpa, dr_text),
             .trent => blk: {
                 const p = try path(gpa, data, &.{ "raw", "trent-mchugh-callan.txt" });
                 defer gpa.free(p);
                 const text = readAll(gpa, io, p) catch {
-                    try out.print("{s}: raw text missing, skipped.\n", .{s.id});
-                    continue;
+                    try out.print("{s}: raw text missing.\n", .{s.id});
+                    return error.IncompleteBuild;
                 };
                 defer gpa.free(text);
+                if (need.whole_files and !isTrent(text)) {
+                    try out.print("{s}: the text file is incomplete or is not the catechism.\n", .{s.id});
+                    return error.IncompleteBuild;
+                }
                 break :blk try parse.trent(gpa, text, dr_text);
             },
             .ccc => blk: {
                 const idx = try path(gpa, data, &.{ "raw", "ccc", "_INDEX.HTM" });
                 defer gpa.free(idx);
                 const index = readAll(gpa, io, idx) catch {
-                    try out.print("{s}: raw pages missing, skipped.\n", .{s.id});
-                    continue;
+                    try out.print("{s}: raw pages missing.\n", .{s.id});
+                    return error.IncompleteBuild;
                 };
                 defer gpa.free(index);
                 const names = try parse.cccPageNames(gpa, index);
                 defer gpa.free(names);
                 var q: parse.Quotes = .empty;
                 errdefer q.deinit(gpa);
+                var ccc: parse.Ccc = .{};
+                defer ccc.deinit(gpa);
                 for (names) |name| {
                     const pp = try path(gpa, data, &.{ "raw", "ccc", name });
                     defer gpa.free(pp);
-                    const html = readAll(gpa, io, pp) catch continue;
+                    const html = readAll(gpa, io, pp) catch {
+                        try out.print("{s}: page {s} is missing.\n", .{ s.id, name });
+                        return error.IncompleteBuild;
+                    };
                     defer gpa.free(html);
-                    try parse.cccPage(gpa, html, &q);
+                    if (!isCccPage(html)) {
+                        try out.print("{s}: page {s} is damaged.\n", .{ s.id, name });
+                        return error.IncompleteBuild;
+                    }
+                    try ccc.page(gpa, html, &q);
                 }
+                if (ccc.found < need.ccc_paragraphs) {
+                    try out.print("{s}: found {d} paragraphs, expected at least {d}.\n", .{ s.id, ccc.found, need.ccc_paragraphs });
+                    return error.IncompleteBuild;
+                }
+                try out.print("{s}: {d} numbered paragraphs found\n", .{ s.id, ccc.found });
                 break :blk try q.toOwnedSlice(gpa);
             },
             .custom => blk: {
@@ -597,7 +779,19 @@ fn build(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
                 defer gpa.free(file);
                 const p = try path(gpa, data, &.{file});
                 defer gpa.free(p);
-                break :blk readAll(gpa, io, p) catch continue;
+                const text = readAll(gpa, io, p) catch {
+                    try out.print("{s}: {s} is missing.\n", .{ s.id, file });
+                    return error.IncompleteBuild;
+                };
+                defer gpa.free(text);
+                var line: usize = 0;
+                break :blk parse.customQuotes(gpa, text, &line) catch |e| switch (e) {
+                    error.BadLine => {
+                        try out.print("{s}: line {d} of {s} is not `reference<TAB>text`.\n", .{ s.id, line, file });
+                        return error.IncompleteBuild;
+                    },
+                    else => return e,
+                };
             },
         };
         defer gpa.free(candidates);
@@ -608,15 +802,531 @@ fn build(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
         }
         const kept = try db.addCandidates(gpa, &cl, &all, s.id, candidates);
         try out.print("{s}: {d} passages, {d} kept with topics\n", .{ s.id, total, kept });
+        if (kept < min_kept) {
+            try out.print("{s}: expected at least {d} quotes.\n", .{ s.id, min_kept });
+            return error.IncompleteBuild;
+        }
     }
 
     const p = try path(gpa, data, &.{"quotes.tsv"});
     defer gpa.free(p);
-    try writeAll(io, p, all.items);
+    // Write beside the old file, then rename, so an interrupted write cannot
+    // leave a partial database.
+    const part = try path(gpa, data, &.{"quotes.tsv.part"});
+    defer gpa.free(part);
+    errdefer Dir.cwd().deleteFile(io, part) catch {};
+    try writeAll(io, part, all.items);
+    try Dir.rename(Dir.cwd(), part, Dir.cwd(), p, io);
     try out.print("Wrote {s}\n", .{p});
+}
+
+// -------------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+/// `s` repeated `n` times (`.text`), for test fixtures.
+fn Repeated(comptime s: []const u8, comptime n: usize) type {
+    return struct {
+        const text = blk: {
+            var out: [s.len * n]u8 = undefined;
+            @setEvalBranchQuota(100_000);
+            for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+            const final = out;
+            break :blk &final;
+        };
+    };
+}
+
+fn tmpData(tmp: *const testing.TmpDir, buf: []u8) ![]u8 {
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+}
+
+fn testEntry(id: []const u8, source: usize, tmask: u64) Entry {
+    return .{ .id = id, .source = source, .tmask = tmask, .topics = "", .ref = "ref", .text = "text" };
+}
+
+fn expectWrap(text: []const u8, width: usize, color: bool, want: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try wrap(&w, text, width, "  ", color);
+    try testing.expectEqualStrings(want, w.buffered());
+}
+
+test "wrap breaks at the width" {
+    try expectWrap("aaa bbb ccc ddd", 7, false, "  aaa bbb\n  ccc ddd\n");
+}
+
+test "wrap counts characters, not bytes" {
+    try expectWrap("\u{e6}\u{e6}\u{e6} \u{e6}\u{e6}\u{e6}", 7, false, "  \u{e6}\u{e6}\u{e6} \u{e6}\u{e6}\u{e6}\n");
+}
+
+test "wrap turns red off at line ends and back on" {
+    const text = "aa \x01bb cc\x02 dd";
+    try expectWrap(text, 5, true, "  aa " ++ red ++ "bb" ++ reset ++ "\n  " ++ red ++ "cc" ++ reset ++ " dd\n");
+    try expectWrap(text, 5, false, "  aa bb\n  cc dd\n");
+}
+
+test "showEntry prints the text and reference" {
+    var buf: [256]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    const e = testEntry("1", 0, 0);
+    try showEntry(&w, &e, false);
+    try testing.expectEqualStrings("  text\n      \u{2014} ref\n\n", w.buffered());
+}
+
+test "isRecent matches whole ids only" {
+    try testing.expect(isRecent("abc\ndef\n", "def"));
+    try testing.expect(!isRecent("abc\ndef\n", "ab"));
+}
+
+test "history is appended to and limited" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+
+    try saveRecent(testing.allocator, testing.io, data, "a\n", &.{ "b", "c" });
+    const first = try loadRecent(testing.allocator, testing.io, data);
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("a\nb\nc\n", first);
+
+    try saveRecent(testing.allocator, testing.io, data, "old\n" ++ Repeated("x\n", recent_limit - 1).text, &.{"new"});
+    const second = try loadRecent(testing.allocator, testing.io, data);
+    defer testing.allocator.free(second);
+    try testing.expectEqualStrings(Repeated("x\n", recent_limit - 1).text ++ "new\n", second);
+}
+
+test "pickEntry respects source, topic and history" {
+    const entries = [_]Entry{
+        testEntry("a", 0, 1), testEntry("b", 0, 2), testEntry("c", 1, 1), testEntry("d", 0, 1),
+    };
+    for (0..20) |_| {
+        try testing.expectEqualStrings("d", pickEntry(testing.io, &entries, "a\n", 0, 0, true).?.id);
+    }
+    try testing.expectEqualStrings("c", pickEntry(testing.io, &entries, "", 1, null, true).?.id);
+    try testing.expectEqual(null, pickEntry(testing.io, &entries, "c\n", 1, null, true));
+    try testing.expectEqualStrings("c", pickEntry(testing.io, &entries, "c\n", 1, null, false).?.id);
+    try testing.expectEqual(null, pickEntry(testing.io, &entries, "", 1, 1, false));
+}
+
+test "a user database replaces the built-in one" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+
+    var builtin_db = try loadDb(testing.allocator, testing.io, data);
+    defer builtin_db.deinit(testing.allocator);
+    try testing.expect(builtin_db.entries.len > 1000);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "quotes.tsv", .data = db.header ++ "\nid1\tccc\tmercy,nonsense\tMine\tMy text\nid2\tunknown\tmercy\tr\tt\n" });
+    var user_db = try loadDb(testing.allocator, testing.io, data);
+    defer user_db.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), user_db.entries.len);
+    try testing.expectEqualStrings("Mine", user_db.entries[0].ref);
+    try testing.expectEqualStrings("My text", user_db.entries[0].text);
+    try testing.expectEqual(@as(u64, 1) << @intCast(db.topicIndex("mercy").?), user_db.entries[0].tmask);
+}
+
+test "an outdated or empty user database is not used" {
+    // The warning is expected; keep the test output quiet.
+    const level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = level;
+
+    for ([_][]const u8{
+        "",
+        "id1\tccc\tmercy\tOld\tOld text\n",
+        "# dkscripture database, version 2\nid1\tccc\tmercy\tOld\tOld text\n",
+    }) |old| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [128]u8 = undefined;
+        const data = try tmpData(&tmp, &buf);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "quotes.tsv", .data = old });
+        var database = try loadDb(testing.allocator, testing.io, data);
+        defer database.deinit(testing.allocator);
+        try testing.expect(database.entries.len > 1000);
+        // The file itself is left alone.
+        const kept = try tmp.dir.readFileAlloc(testing.io, "quotes.tsv", testing.allocator, .limited(1024));
+        defer testing.allocator.free(kept);
+        try testing.expectEqualStrings(old, kept);
+    }
+}
+
+/// The red spans of one built-in verse, joined with "|".
+fn redWords(ref: []const u8, out: []u8) ![]const u8 {
+    var database = try loadDb(testing.allocator, testing.io, "/dev/null/none");
+    defer database.deinit(testing.allocator);
+    var w = Io.Writer.fixed(out);
+    for (database.entries) |e| {
+        if (!std.mem.startsWith(u8, e.ref, ref) or !std.mem.startsWith(u8, e.ref[ref.len..], " (")) continue;
+        var rest = e.text;
+        while (std.mem.indexOfScalar(u8, rest, db.christ_on)) |a| {
+            const b = std.mem.indexOfScalarPos(u8, rest, a, db.christ_off).?;
+            if (w.buffered().len > 0) try w.writeAll("|");
+            try w.writeAll(rest[a + 1 .. b]);
+            rest = rest[b + 1 ..];
+        }
+        return w.buffered();
+    }
+    return error.VerseNotFound;
+}
+
+test "built-in red letters: other speakers and narration are not red" {
+    var buf: [1024]u8 = undefined;
+    for ([_][]const u8{
+        "Matthew 26:63", "Mark 1:8",  "Mark 5:23",  "Mark 14:31", "Mark 15:37", "Luke 3:7",
+        "Luke 18:38",    "John 1:23", "John 19:35", "John 20:18", "John 11:13",
+    }) |ref| try testing.expectEqualStrings("", try redWords(ref, &buf));
+    for ([_][2][]const u8{
+        .{ "Matthew 8:13", "Go, and as thou hast believed, so be it done to thee." },
+        .{ "Luke 23:46", "Father, into thy hands I commend my spirit." },
+        .{ "John 20:16", "Mary." },
+        .{ "John 19:30", "It is consummated." },
+        .{ "John 21:17", "Simon, son of John, lovest thou me?|Feed my sheep." },
+    }) |c| try testing.expectEqualStrings(c[1], try redWords(c[0], &buf));
+}
+
+test "built-in red letters match the reviewed table exactly" {
+    var database = try loadDb(testing.allocator, testing.io, "/dev/null/none");
+    defer database.deinit(testing.allocator);
+    var in_database: usize = 0;
+    for (database.entries) |e| in_database += std.mem.count(u8, e.text, &.{db.christ_on});
+    var listed: usize = 0;
+    var lines = std.mem.splitScalar(u8, @embedFile("words_of_christ.tsv"), '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        listed += 1;
+        var buf: [1024]u8 = undefined;
+        const tab = std.mem.indexOfScalar(u8, line, '\t').?;
+        const red_words = try redWords(line[0..tab], &buf);
+        try testing.expect(std.mem.indexOf(u8, red_words, line[tab + 1 ..]) != null);
+    }
+    try testing.expectEqual(listed, in_database);
+}
+
+test "the built-in database is well formed" {
+    const gpa = testing.allocator;
+    var ids = std.StringHashMap(void).init(gpa);
+    defer ids.deinit();
+    var counts: [sources.len]usize = @splat(0);
+    var lines = std.mem.splitScalar(u8, embedded_quotes, '\n');
+    try testing.expectEqualStrings(db.header, lines.next().?);
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try testing.expectEqual(@as(usize, 4), std.mem.count(u8, line, "\t"));
+        var f = std.mem.splitScalar(u8, line, '\t');
+        try testing.expect(!(try ids.getOrPut(f.next().?)).found_existing);
+        counts[sourceIndex(f.next().?) orelse return error.UnknownSource] += 1;
+        var tags = std.mem.splitScalar(u8, f.next().?, ',');
+        while (tags.next()) |t| try testing.expect(db.topicIndex(t) != null);
+        try testing.expect(f.next().?.len > 0);
+        // Red markers come in pairs, in order.
+        var open = false;
+        for (f.next().?) |c| {
+            if (c != db.christ_on and c != db.christ_off) continue;
+            try testing.expectEqual(c == db.christ_off, open);
+            open = !open;
+        }
+        try testing.expect(!open);
+    }
+    for (sources, counts) |s, n| {
+        if (s.kind != .ccc) try testing.expect(n > 100);
+    }
+}
+
+// The CCC is under copyright, so none of it may be in the repository. If this
+// fails, data/quotes.tsv was probably copied from a full build; see README.md.
+test "the built-in database holds nothing from the Catechism of the Catholic Church" {
+    try testing.expect(std.mem.indexOf(u8, embedded_quotes, "\tccc\t") == null);
+    try testing.expect(std.mem.indexOf(u8, embedded_quotes, "CCC \u{a7}") == null);
+}
+
+test "missing sources say how to get them" {
+    var buf: [512]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var missing: [sources.len]bool = @splat(false);
+    try missingNotes(&w, missing);
+    try testing.expectEqualStrings("", w.buffered());
+    missing[sourceIndex("ccc").?] = true;
+    try missingNotes(&w, missing);
+    try testing.expectEqualStrings("  No Catechism of the Catholic Church quotes yet. To get them, run: dkscripture fetch\n", w.buffered());
+}
+
+test "the built-in Bible quotes cite all 73 books, each verse once" {
+    const gpa = testing.allocator;
+    var books = std.StringHashMap(void).init(gpa);
+    defer books.deinit();
+    var refs = std.StringHashMap(void).init(gpa);
+    defer refs.deinit();
+    var charity_is_patient = false;
+    var lines = std.mem.splitScalar(u8, embedded_quotes, '\n');
+    while (lines.next()) |line| {
+        var f = std.mem.splitScalar(u8, line, '\t');
+        _ = f.next();
+        if (!eql(f.next() orelse continue, "dr")) continue;
+        _ = f.next();
+        const ref = f.next().?;
+        try testing.expect(!(try refs.getOrPut(ref)).found_existing);
+        // "<book> <chapter>:<verse> (Douay-Rheims)"
+        const colon = std.mem.indexOfScalar(u8, ref, ':').?;
+        try books.put(ref[0..std.mem.lastIndexOfScalar(u8, ref[0..colon], ' ').?], {});
+        if (std.mem.startsWith(u8, f.rest(), "Charity is patient")) {
+            try testing.expectEqualStrings("1 Corinthians 13:4 (Douay-Rheims)", ref);
+            charity_is_patient = true;
+        }
+    }
+    try testing.expectEqual(@as(u32, 73), books.count());
+    try testing.expect(charity_is_patient);
+}
+
+test "damaged English downloads are recognised" {
+    const gpa = testing.allocator;
+    var bible: std.ArrayList(u8) = .empty;
+    defer bible.deinit(gpa);
+    for (0..73) |i| {
+        var line: [32]u8 = undefined;
+        try bible.appendSlice(gpa, try std.fmt.bufPrint(&line, "Book{c}{c} Chapter 1\n", .{ 'a' + @as(u8, @intCast(i / 26)), 'a' + @as(u8, @intCast(i % 26)) }));
+    }
+    try bible.appendNTimes(gpa, ' ', 5_000_000);
+    try testing.expect(!isDouayRheims(bible.items)); // no end marker: cut off
+    try bible.appendSlice(gpa, "\n*** END OF THE PROJECT GUTENBERG EBOOK X ***\n");
+    try testing.expect(isDouayRheims(bible.items));
+    bible.items[0] = '1'; // a header is lost, so a book is missing
+    try testing.expect(!isDouayRheims(bible.items));
+
+    const trent = try gpa.alloc(u8, 1_300_000);
+    defer gpa.free(trent);
+    @memset(trent, ' ');
+    @memcpy(trent[10..19], "CATECHISM");
+    try testing.expect(isTrent(trent));
+    try testing.expect(!isTrent(trent[0 .. trent.len - 1]));
+    trent[0] = '<';
+    try testing.expect(!isTrent(trent));
+
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(gpa);
+    try index.appendSlice(gpa, "<html>");
+    for (0..min_ccc_pages) |i| {
+        var link: [32]u8 = undefined;
+        try index.appendSlice(gpa, try std.fmt.bufPrint(&link, " __P{d}.HTM", .{i}));
+    }
+    try testing.expect(!isCccIndex(index.items)); // cut off
+    try index.appendSlice(gpa, "</html>\r\n");
+    try testing.expect(isCccIndex(index.items));
+    try testing.expect(!isCccIndex("<html>__P1.HTM</html>"));
+    try testing.expect(isCccPage("<html><a href=__P2.HTM></a></html>"));
+    try testing.expect(!isCccPage("<html>Service unavailable</html>"));
+    try testing.expect(!isCccPage("<html><a href=__P2.HTM></a>"));
+}
+
+test "fetch options" {
+    var bad: []const u8 = "";
+    try testing.expectEqual(FetchOptions{}, try parseFetchArgs(&.{}, &bad));
+    try testing.expectEqual(FetchOptions{ .force = true }, try parseFetchArgs(&.{"--force"}, &bad));
+    try testing.expectEqual(FetchOptions{ .force = true, .latin = true }, try parseFetchArgs(&.{ "--latin", "-f" }, &bad));
+    try testing.expectError(error.UnknownOption, parseFetchArgs(&.{"--latn"}, &bad));
+    try testing.expectEqualStrings("--latn", bad);
+}
+
+const test_verse = "Matthew Chapter 5\n\n5:7. Blessed are the merciful: for they shall obtain mercy from God.\n";
+// Trent only keeps words found in the Bible text, so reuse the verse's words.
+const test_trent_line = "Blessed are the merciful, for they shall obtain mercy from God, for they are the merciful, " ++
+    "for they shall obtain mercy from God, for they are blessed from God.";
+const test_ccc_page = "<html><p class=MsoNormal>5\nBlessed are the merciful: for they shall obtain mercy from God.</p>__P2</html>";
+
+/// A complete, tiny set of English sources.
+fn writeSources(dir: Dir) !void {
+    try dir.createDirPath(testing.io, "raw/ccc");
+    for ([_][2][]const u8{
+        .{ "raw/douay-rheims.txt", test_verse },
+        .{ "raw/trent-mchugh-callan.txt", test_trent_line },
+        .{ "raw/ccc/_INDEX.HTM", "<a href=\"__P1.HTM\">one</a> <a href=\"__P2.HTM\">two</a>" },
+        .{ "raw/ccc/__P1.HTM", test_ccc_page },
+        // With two pages, losing one still leaves enough quotes, so only the
+        // missing-page check can stop the build.
+        .{ "raw/ccc/__P2.HTM", "<html><p class=MsoNormal>6\nBlessed are the merciful: for they shall obtain mercy from God.</p>__P1</html>" },
+    }) |f| try dir.writeFile(testing.io, .{ .sub_path = f[0], .data = f[1] });
+}
+
+/// `build` must fail and leave the existing database alone.
+fn expectDatabaseKept(tmp: *const testing.TmpDir, data: []const u8, need: Requirements) !void {
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "quotes.tsv", .data = "good" });
+    var log: [2048]u8 = undefined;
+    var w = Io.Writer.fixed(&log);
+    try testing.expectError(error.IncompleteBuild, build(testing.allocator, testing.io, data, &w, need));
+    const got = try tmp.dir.readFileAlloc(testing.io, "quotes.tsv", testing.allocator, .limited(1024));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("good", got);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "quotes.tsv.part", .{}));
+}
+
+const one_each: Requirements = .{ .quotes = @splat(1), .bible_books = 1, .ccc_paragraphs = 1, .whole_files = false };
+
+test "build writes a database from complete sources" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+    try writeSources(tmp.dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "quotes.tsv", .data = "old" });
+
+    var log: [2048]u8 = undefined;
+    var w = Io.Writer.fixed(&log);
+    try build(testing.allocator, testing.io, data, &w, one_each);
+
+    var database = try loadDb(testing.allocator, testing.io, data);
+    defer database.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 4), database.entries.len);
+    try testing.expectEqualStrings("Matthew 5:7 (Douay-Rheims)", database.entries[0].ref);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "quotes.tsv.part", .{}));
+}
+
+test "build keeps the database when a source is missing" {
+    for ([_][]const u8{
+        "raw/douay-rheims.txt", "raw/trent-mchugh-callan.txt", "raw/ccc/_INDEX.HTM", "raw/ccc/__P2.HTM",
+    }) |missing| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [128]u8 = undefined;
+        const data = try tmpData(&tmp, &buf);
+        try writeSources(tmp.dir);
+        // The full set builds, so the failure below is due to the missing file.
+        var log: [2048]u8 = undefined;
+        var w = Io.Writer.fixed(&log);
+        try build(testing.allocator, testing.io, data, &w, one_each);
+        try tmp.dir.deleteFile(testing.io, missing);
+        try expectDatabaseKept(&tmp, data, one_each);
+    }
+}
+
+test "build keeps the database when a source is wrong or too small" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+    try writeSources(tmp.dir);
+    // Fine for the tiny fixtures, but far below what real sources give.
+    try expectDatabaseKept(&tmp, data, required);
+    var whole = one_each;
+    whole.whole_files = true; // the tiny fixtures are not whole downloads
+    try expectDatabaseKept(&tmp, data, whole);
+    // Each requirement is enough on its own to stop the build.
+    var books = one_each;
+    books.bible_books = 2;
+    try expectDatabaseKept(&tmp, data, books);
+    var paragraphs = one_each;
+    paragraphs.ccc_paragraphs = 3;
+    try expectDatabaseKept(&tmp, data, paragraphs);
+    for (0..sources.len) |s| {
+        var quotes = one_each;
+        quotes.quotes[s] = 100;
+        try expectDatabaseKept(&tmp, data, quotes);
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/douay-rheims.txt", .data = "<html>error</html>" });
+    try expectDatabaseKept(&tmp, data, one_each);
+}
+
+/// A Bible file that passes the whole-file check: 73 books and the end marker.
+fn appendWholeBible(gpa: Allocator, bible: *std.ArrayList(u8)) !void {
+    try bible.appendSlice(gpa, test_verse ++ "\n");
+    for (1..73) |i| {
+        var line: [32]u8 = undefined;
+        try bible.appendSlice(gpa, try std.fmt.bufPrint(&line, "Book{c}{c} Chapter 1\n", .{ 'a' + @as(u8, @intCast(i / 26)), 'a' + @as(u8, @intCast(i % 26)) }));
+    }
+    try bible.appendNTimes(gpa, ' ', 5_000_000);
+    try bible.appendSlice(gpa, "\n*** END OF THE PROJECT GUTENBERG EBOOK X ***\n");
+}
+
+fn expectBuildMessage(data: []const u8, need: Requirements, message: []const u8) !void {
+    var log: [2048]u8 = undefined;
+    var w = Io.Writer.fixed(&log);
+    try testing.expectError(error.IncompleteBuild, build(testing.allocator, testing.io, data, &w, need));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), message) != null);
+}
+
+test "build checks that the Bible and Trent files are whole" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+    try writeSources(tmp.dir);
+    var need = one_each;
+    need.whole_files = true;
+    try expectBuildMessage(data, need, "dr: the Bible file is incomplete");
+
+    // With a whole Bible, the tiny Trent file is what gets rejected.
+    var bible: std.ArrayList(u8) = .empty;
+    defer bible.deinit(testing.allocator);
+    try appendWholeBible(testing.allocator, &bible);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/douay-rheims.txt", .data = bible.items });
+    try expectBuildMessage(data, need, "trent: the text file is incomplete");
+}
+
+test "build keeps the database when a CCC page is damaged" {
+    // An error page, and a page cut off after a complete paragraph. The other
+    // page still satisfies the counts, so only the page check can stop these.
+    for ([_][]const u8{
+        "<html>Service unavailable</html>",
+        test_ccc_page[0 .. test_ccc_page.len - "__P2</html>".len],
+    }) |damaged| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [128]u8 = undefined;
+        const data = try tmpData(&tmp, &buf);
+        try writeSources(tmp.dir);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/ccc/__P2.HTM", .data = damaged });
+        try expectDatabaseKept(&tmp, data, one_each);
+    }
+}
+
+test "the required quote counts are met by the built-in database" {
+    var counts: [sources.len]usize = @splat(0);
+    var lines = std.mem.splitScalar(u8, embedded_quotes, '\n');
+    while (lines.next()) |line| {
+        var f = std.mem.splitScalar(u8, line, '\t');
+        _ = f.next();
+        counts[sourceIndex(f.next() orelse continue) orelse continue] += 1;
+    }
+    // Met by the real sources, and close enough to them to notice a loss. The
+    // CCC is not built in; a full build of the real sources keeps 1844.
+    for (sources, counts, required.quotes) |s, built_in, need| {
+        const have = if (s.kind == .ccc) 1844 else built_in;
+        try testing.expect(have >= need and need * 10 >= have * 9);
+    }
+    try testing.expectEqual(@as(usize, 73), required.bible_books);
+    try testing.expectEqual(@as(usize, 2865), required.ccc_paragraphs);
+    try testing.expect(required.whole_files);
+}
+
+test "history is saved on a fresh install" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    var sub: [160]u8 = undefined;
+    const data = try std.fmt.bufPrint(&sub, "{s}/not/created/yet", .{try tmpData(&tmp, &buf)});
+    try saveRecent(testing.allocator, testing.io, data, "", &.{"a"});
+    const got = try loadRecent(testing.allocator, testing.io, data);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("a\n", got);
+}
+
+test "known bug CLI-13: a missing final newline does not join two ids" {
+    if (!@import("test_options").known_bugs) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+    try saveRecent(testing.allocator, testing.io, data, "a", &.{"b"});
+    const got = try loadRecent(testing.allocator, testing.io, data);
+    defer testing.allocator.free(got);
+    try testing.expect(isRecent(got, "a"));
 }
 
 test {
     _ = parse;
     _ = db;
+    _ = latin;
+    _ = downloader;
 }

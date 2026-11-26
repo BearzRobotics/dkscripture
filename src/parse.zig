@@ -17,14 +17,48 @@ fn addQuote(gpa: Allocator, out: *Quotes, ref: []const u8, text: []const u8) !vo
     try out.append(gpa, '\n');
 }
 
-/// Collapse whitespace runs to single spaces and trim the ends.
+/// A hand-written source: `reference<TAB>text` lines. Blank lines and lines
+/// starting with `#` are ignored. Both parts are cleaned like any other source.
+/// Fails on the first other line, whose number is stored in `bad_line`.
+pub fn customQuotes(gpa: Allocator, text: []const u8, bad_line: *usize) ![]u8 {
+    var out: Quotes = .empty;
+    errdefer out.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var n: usize = 0;
+    while (lines.next()) |raw| {
+        n += 1;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.trim(u8, line, " \t").len == 0 or line[0] == '#') continue;
+        bad_line.* = n;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.BadLine;
+        const ref = try squash(gpa, line[0..tab]);
+        defer gpa.free(ref);
+        const quote = try squash(gpa, line[tab + 1 ..]);
+        defer gpa.free(quote);
+        if (ref.len == 0 or quote.len == 0) return error.BadLine;
+        try addQuote(gpa, &out, ref, quote);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Collapse whitespace runs to single spaces and trim the ends. Control
+/// characters are removed, so no source can send escape sequences to the
+/// terminal or forge the red-letter markers.
 fn squash(gpa: Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var pending_space = false;
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
         if (std.ascii.isWhitespace(c)) {
             pending_space = out.items.len != 0;
+            continue;
+        }
+        if (c < 0x20 or c == 0x7F) continue;
+        // U+0080..U+009F, the C1 controls, are C2 80..C2 9F in UTF-8.
+        if (c == 0xC2 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x9F) {
+            i += 1;
             continue;
         }
         if (pending_space) try out.append(gpa, ' ');
@@ -34,18 +68,59 @@ fn squash(gpa: Allocator, s: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// Shorten `s` to at most `max` bytes, ending on a sentence boundary that is
-/// at least `min` bytes in. Returns null if no such boundary exists.
-fn clipToSentence(s: []const u8, min: usize, max: usize) ?[]const u8 {
-    if (s.len <= max) return s;
-    var i: usize = @min(max, s.len - 1);
-    while (i >= min) : (i -= 1) {
-        const c = s[i];
-        if ((c == '.' or c == '?' or c == '!') and (i + 1 == s.len or s[i + 1] == ' ')) {
-            return s[0 .. i + 1];
-        }
+/// Closing quotation marks and brackets that may follow a full stop.
+const closers = [_][]const u8{ "\"", "'", ")", "]", "\u{2019}", "\u{201D}" };
+
+/// Words whose full stop does not end a sentence. Single capitals (initials,
+/// "A.D.") are treated the same way.
+const abbreviations = [_][]const u8{ "St", "SS", "cf", "Cf", "v", "vv", "e.g", "i.e", "Mt", "Fr", "Dr", "Mr", "vs", "ch", "chap", "no", "p", "pp", "viz" };
+
+fn isAbbreviation(before: []const u8) bool {
+    var start = before.len;
+    while (start > 0 and (std.ascii.isAlphabetic(before[start - 1]) or before[start - 1] == '.')) start -= 1;
+    const word = before[start..];
+    if (word.len == 1 and std.ascii.isUpper(word[0])) return true;
+    for (abbreviations) |a| {
+        if (std.mem.eql(u8, word, a)) return true;
     }
-    return null;
+    return false;
+}
+
+/// If a sentence ends with the punctuation at `s[i]`, the length up to and
+/// including any closing quotes; otherwise null.
+fn sentenceEnd(s: []const u8, i: usize) ?usize {
+    if (s[i] != '.' and s[i] != '?' and s[i] != '!') return null;
+    if (s[i] == '.' and isAbbreviation(s[0..i])) return null;
+    var j = i + 1;
+    more: while (true) {
+        for (closers) |c| {
+            if (std.mem.startsWith(u8, s[j..], c)) {
+                j += c.len;
+                continue :more;
+            }
+        }
+        break;
+    }
+    if (j == s.len) return j;
+    if (s[j] != ' ' or j + 1 >= s.len) return null;
+    const next = s[j + 1 ..];
+    if (next[0] == '.') return null;
+    if (!std.ascii.isLower(next[0])) return j;
+    // A lowercase word next means the sentence goes on (". . . guards"),
+    // except that the CCC pages often print a new sentence's "The" as "the".
+    const ellipsis = std.mem.endsWith(u8, std.mem.trimEnd(u8, s[0..i], " "), ".");
+    return if (!ellipsis and std.mem.startsWith(u8, next, "the ")) j else null;
+}
+
+/// The longest prefix of `s` that ends a sentence and is `min` to `max` bytes
+/// long. Returns null if there is none, so a quote never stops mid-sentence.
+fn clipToSentence(s: []const u8, min: usize, max: usize) ?[]const u8 {
+    var best: ?[]const u8 = null;
+    for (0..@min(s.len, max)) |i| {
+        const end = sentenceEnd(s, i) orelse continue;
+        if (end >= min and end <= max) best = s[0..end];
+    }
+    return best;
 }
 
 // ---------------------------------------------------------------- Douay-Rheims
@@ -61,13 +136,14 @@ pub fn douayRheims(gpa: Allocator, text: []const u8) ![]u8 {
     var verse: std.ArrayList(u8) = .empty;
     defer verse.deinit(gpa);
     var verse_ref: []const u8 = ""; // "c:v", slice into `text`
-    var speech: Speech = .{};
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
+        // The licence that follows the Bible is not part of it.
+        if (std.mem.startsWith(u8, raw, "*** END OF THE PROJECT GUTENBERG")) break;
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) {
-            try flushVerse(gpa, &out, book, verse_ref, &verse, &speech);
+            try flushVerse(gpa, &out, book, verse_ref, &verse);
             verse_ref = "";
             continue;
         }
@@ -77,9 +153,7 @@ pub fn douayRheims(gpa: Allocator, text: []const u8) ![]u8 {
             continue;
         }
         if (parseChapterHeader(line)) |b| {
-            if (!std.mem.eql(u8, b, book)) speech = .{ .in_gospel = isGospel(b) };
             book = b;
-            speech.jesus_ctx = true; // a new chapter usually resumes with Jesus
             continue;
         }
         if (parseVerseStart(line)) |v| {
@@ -88,19 +162,36 @@ pub fn douayRheims(gpa: Allocator, text: []const u8) ![]u8 {
             try verse.appendSlice(gpa, v.text);
         }
     }
-    try flushVerse(gpa, &out, book, verse_ref, &verse, &speech);
+    try flushVerse(gpa, &out, book, verse_ref, &verse);
     return out.toOwnedSlice(gpa);
 }
 
-fn flushVerse(gpa: Allocator, out: *Quotes, book: []const u8, ref: []const u8, verse: *std.ArrayList(u8), speech: *Speech) !void {
+/// How many different books have chapter headers in the Bible text.
+pub fn bookCount(text: []const u8) usize {
+    var count: usize = 0;
+    var book: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const b = parseChapterHeader(std.mem.trim(u8, raw, " \t\r")) orelse continue;
+        if (!std.mem.eql(u8, b, book)) count += 1;
+        book = b;
+    }
+    return count;
+}
+
+fn flushVerse(gpa: Allocator, out: *Quotes, book: []const u8, ref: []const u8, verse: *std.ArrayList(u8)) !void {
     defer verse.clearRetainingCapacity();
     if (ref.len == 0 or book.len == 0) return;
     const plain = try squash(gpa, verse.items);
     defer gpa.free(plain);
-    const t = try markChrist(gpa, plain, speech);
+    const name = try std.fmt.allocPrint(gpa, "{s} {s}", .{ book, ref });
+    defer gpa.free(name);
+    // The limits apply to the text alone, not to the red markers. Short sayings
+    // of Our Lord in the reviewed table are kept as well.
+    if (plain.len > 450 or (plain.len < 60 and !hasWordsOfChrist(name))) return;
+    const t = try markWordsOfChrist(gpa, name, plain);
     defer gpa.free(t);
-    if (t.len < 60 or t.len > 450) return;
-    const r = try std.fmt.allocPrint(gpa, "{s} {s} (Douay-Rheims)", .{ book, ref });
+    const r = try std.fmt.allocPrint(gpa, "{s} (Douay-Rheims)", .{name});
     defer gpa.free(r);
     try addQuote(gpa, out, r, t);
 }
@@ -110,8 +201,15 @@ fn parseChapterHeader(line: []const u8) ?[]const u8 {
     const num = line[i + " Chapter ".len ..];
     if (num.len == 0) return null;
     for (num) |c| if (!std.ascii.isDigit(c)) return null;
-    if (std.ascii.isDigit(line[0])) return null;
-    return line[0..i];
+    const book = line[0..i];
+    // "Genesis", "Canticle of Canticles" or "1 Kings". Anything with other
+    // punctuation or digits is a verse or a note, not a header.
+    var name = book;
+    if (name.len > 2 and name[0] >= '1' and name[0] <= '4' and name[1] == ' ') name = name[2..];
+    for (name) |c| {
+        if (!std.ascii.isAlphabetic(c) and c != ' ') return null;
+    }
+    return book;
 }
 
 const Verse = struct { ref: []const u8, text: []const u8 };
@@ -123,189 +221,62 @@ fn parseVerseStart(line: []const u8) ?Verse {
     i += 1;
     const vstart = i;
     while (i < line.len and std.ascii.isDigit(line[i])) i += 1;
-    if (i == vstart or i + 1 >= line.len or line[i] != '.' or line[i + 1] != ' ') return null;
-    return .{ .ref = line[0..i], .text = line[i + 2 ..] };
+    if (i == vstart or i + 1 >= line.len or line[i] != '.') return null;
+    // A few verses in the source have no space after the number.
+    var text_start = i + 1;
+    if (line[text_start] == ' ') {
+        text_start += 1;
+    } else if (!std.ascii.isUpper(line[text_start])) {
+        return null;
+    }
+    return .{ .ref = line[0..i], .text = line[text_start..] };
 }
 
 // ---------------------------------------------- Words of Christ in the Gospels
 
-/// The Douay-Rheims text has no quotation marks; speech is introduced like
-/// `Jesus saith to her: Give me to drink.` We follow who is speaking from
-/// verse to verse and wrap Our Lord's words in `christ_on`/`christ_off`.
-/// This is a heuristic: it handles dialogue and discourses well, and can
-/// miss the narrative part of parables.
-const Speech = struct {
-    in_gospel: bool = false,
-    /// Christ was speaking in the previous verse.
-    carry: bool = false,
-    /// The narrative is currently about Jesus, so "he said" means him.
-    jesus_ctx: bool = true,
+/// The Douay-Rheims text has no quotation marks, and guessing the speaker put
+/// other people's words in red. So the words to colour are listed verse by
+/// verse in this reviewed table. A verse that is not listed is never coloured.
+const christ_table = @embedFile("words_of_christ.tsv");
+
+/// The spans listed for one verse ("John 3:16"), in order.
+const ListedWords = struct {
+    verse: []const u8,
+    lines: std.mem.SplitIterator(u8, .scalar) = std.mem.splitScalar(u8, christ_table, '\n'),
+
+    fn next(it: *ListedWords) ?[]const u8 {
+        while (it.lines.next()) |line| {
+            if (line.len > it.verse.len and line[it.verse.len] == '\t' and std.mem.startsWith(u8, line, it.verse)) {
+                return line[it.verse.len + 1 ..];
+            }
+        }
+        return null;
+    }
 };
 
-fn isGospel(book: []const u8) bool {
-    const names = [_][]const u8{ "Matthew", "Mark", "Luke", "John" };
-    for (names) |n| {
-        if (std.mem.eql(u8, book, n)) return true;
-    }
-    return false;
+fn hasWordsOfChrist(verse: []const u8) bool {
+    var it: ListedWords = .{ .verse = verse };
+    return it.next() != null;
 }
 
-const speech_verbs = [_][]const u8{ "said", "saith", "answered", "answering", "spoke", "cried", "asked", "say", "saying" };
-const person_words = [_][]const u8{ "i", "my", "me", "mine", "you", "ye", "thou", "thee", "thy", "thine", "your", "yours" };
-/// Phrases that mark narration, i.e. the end of a speech.
-const narrative_cues = [_][]const u8{ "Jesus", "disciples", "multitude", "multitudes", "Pharisees", "scribes", "it came to pass", "departed", "was come", "went up", "went out", "went into", "abode", "he went", "went again", "walked" };
-
-fn wordIn(list: []const []const u8, w: []const u8) bool {
-    var buf: [16]u8 = undefined;
-    if (w.len > buf.len) return false;
-    const lw = std.ascii.lowerString(&buf, w);
-    for (list) |x| {
-        if (std.mem.eql(u8, x, lw)) return true;
-    }
-    return false;
-}
-
-fn hasPersonWord(s: []const u8) bool {
-    var it = std.mem.tokenizeAny(u8, s, " ,.;:?!\"'()[]");
-    while (it.next()) |w| {
-        if (wordIn(&person_words, w)) return true;
-    }
-    return false;
-}
-
-fn hasNarrativeCue(s: []const u8) bool {
-    for (narrative_cues) |c| {
-        if (std.mem.indexOf(u8, s, c) != null) return true;
-    }
-    return false;
-}
-
-fn markChrist(gpa: Allocator, s: []const u8, st: *Speech) ![]u8 {
+/// `text` with `christ_on`/`christ_off` around the listed words. A span that
+/// does not occur in the text (a changed source) is left uncoloured.
+fn markWordsOfChrist(gpa: Allocator, verse: []const u8, text: []const u8) ![]u8 {
     const db = @import("db.zig");
-    if (!st.in_gospel) return gpa.dupe(u8, s);
-
-    // 1. A speech introduction near the start: "<speaker> <verb> ...: words"
-    const head = s[0..@min(s.len, 140)];
-    var it = std.mem.tokenizeAny(u8, head, " ,;:");
-    var verb_at: ?usize = null;
-    var verb_end: usize = 0;
-    while (it.next()) |w| {
-        if (wordIn(&speech_verbs, w)) {
-            verb_end = it.index;
-            verb_at = it.index - w.len;
-            break;
-        }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var done: usize = 0;
+    var spans: ListedWords = .{ .verse = verse };
+    while (spans.next()) |words| {
+        const at = std.mem.indexOfPos(u8, text, done, words) orelse continue;
+        try out.appendSlice(gpa, text[done..at]);
+        try out.append(gpa, db.christ_on);
+        try out.appendSlice(gpa, words);
+        try out.append(gpa, db.christ_off);
+        done = at + words.len;
     }
-    if (verb_at) |v| {
-        // Where the speech starts: a colon soon after the verb, else a comma.
-        const colon = std.mem.indexOfScalarPos(u8, s, verb_end, ':');
-        const comma = std.mem.indexOfScalarPos(u8, s, verb_end, ',');
-        const sep: ?usize = if (colon != null and colon.? < verb_end + 90)
-            colon
-        else if (comma != null and comma.? < verb_end + 50)
-            comma
-        else
-            null;
-        if (sep) |c| {
-            var subject = std.mem.trim(u8, s[0..v], " ,");
-            for ([_][]const u8{ "And ", "But ", "Then ", "Now ", "Yet " }) |p| {
-                if (std.mem.startsWith(u8, subject, p)) subject = subject[p.len..];
-            }
-            const last = lastWord(subject);
-            // "But I say to you": the subject is the speaker's own pronoun, and
-            // inside a speech any subject without a proper name is just part of it.
-            const own_words = subject.len == 0 or hasPersonWord(subject) or
-                (st.carry and !wordIn(&.{ "he", "they", "she" }, last) and !hasCapital(subject) and !isNarrator(subject) and wordCount(subject) <= 3);
-            if (own_words) return markContinuation(gpa, s, st);
-            const names_jesus = std.mem.startsWith(u8, subject, "Jesus") or
-                std.mem.startsWith(u8, subject, "The Lord") or std.mem.eql(u8, last, "Jesus");
-            // "...opening his mouth he taught them, saying:" - a lone "he" in a
-            // subject with no other name means the narrative's main figure.
-            const is_he = wordIn(&.{"he"}, last) or (!hasCapital(subject) and hasWord(subject, "he"));
-            const christ = names_jesus or (is_he and (st.carry or st.jesus_ctx));
-            const was_carry = st.carry;
-            st.carry = christ;
-            if (names_jesus or christ) {
-                st.jesus_ctx = true;
-            } else if (!is_he and !wordIn(&.{ "they", "she" }, last)) {
-                st.jesus_ctx = false; // someone else is speaking
-            }
-            const rest = std.mem.trim(u8, s[c + 1 ..], " ");
-            // A bare "he said" is ambiguous (Herod? a bystander?): only trust it
-            // if Christ was already speaking or the words are plainly his.
-            if (christ and !names_jesus and !was_carry and rest.len > 0 and !hasPersonWord(rest)) {
-                st.carry = false;
-                return gpa.dupe(u8, s);
-            }
-            if (!christ) return gpa.dupe(u8, s);
-            if (rest.len == 0) return gpa.dupe(u8, s);
-            return std.fmt.allocPrint(gpa, "{s} {c}{s}{c}", .{ s[0 .. c + 1], db.christ_on, rest, db.christ_off });
-        }
-    }
-
-    // 2. No introduction: carry on if Christ was speaking, unless narration.
-    return markContinuation(gpa, s, st);
-}
-
-fn markContinuation(gpa: Allocator, s: []const u8, st: *Speech) ![]u8 {
-    const db = @import("db.zig");
-    if (st.carry) {
-        if (hasPersonWord(s) or (!hasNarrativeCue(s) and !looksNarrative(s))) {
-            return std.fmt.allocPrint(gpa, "{c}{s}{c}", .{ db.christ_on, s, db.christ_off });
-        }
-    }
-    st.carry = false;
-    if (std.mem.indexOf(u8, s, "Jesus") != null) st.jesus_ctx = true;
-    return gpa.dupe(u8, s);
-}
-
-/// Subjects that mean a bystander is speaking, not Our Lord.
-fn isNarrator(subject: []const u8) bool {
-    var it = std.mem.tokenizeScalar(u8, subject, ' ');
-    while (it.next()) |w| {
-        if (wordIn(&.{ "men", "wondered", "who", "people", "multitude", "multitudes", "disciples", "woman", "man", "they", "themselves", "thought", "reasoned", "angel", "angels", "others", "some", "one", "many" }, w)) return true;
-    }
-    return false;
-}
-
-fn wordCount(s: []const u8) usize {
-    var n: usize = 0;
-    var it = std.mem.tokenizeScalar(u8, s, ' ');
-    while (it.next()) |_| n += 1;
-    return n;
-}
-
-/// Past-tense storytelling ("was", "followed"...) with no "you/I" to show
-/// it is a discourse. Used to be careful about what we paint red.
-fn looksNarrative(s: []const u8) bool {
-    if (std.mem.indexOf(u8, s, " was ") != null or std.mem.indexOf(u8, s, " were ") != null or
-        std.mem.indexOf(u8, s, " had ") != null) return true;
-    var it = std.mem.tokenizeAny(u8, s, " ,.;:?!\"'()[]");
-    while (it.next()) |w| {
-        if (wordIn(&.{ "saw", "followed", "came", "went", "took", "rose", "fell", "entered", "sat", "stood", "wondered", "marvelled", "glorifying" }, w)) return true;
-    }
-    return false;
-}
-
-fn hasWord(s: []const u8, word: []const u8) bool {
-    var it = std.mem.tokenizeAny(u8, s, " ,;:");
-    while (it.next()) |w| {
-        if (wordIn(&.{word}, w)) return true;
-    }
-    return false;
-}
-
-fn hasCapital(s: []const u8) bool {
-    for (s) |c| {
-        if (std.ascii.isUpper(c)) return true;
-    }
-    return false;
-}
-
-fn lastWord(s: []const u8) []const u8 {
-    const t = std.mem.trimEnd(u8, s, " ,");
-    const i = std.mem.lastIndexOfScalar(u8, t, ' ') orelse return t;
-    return t[i + 1 ..];
+    try out.appendSlice(gpa, text[done..]);
+    return out.toOwnedSlice(gpa);
 }
 
 // ------------------------------------------------- Catechism of the Council of Trent
@@ -340,15 +311,20 @@ pub fn trent(gpa: Allocator, raw_text: []const u8, dr_text: []const u8) ![]u8 {
     var out: Quotes = .empty;
     errdefer out.deinit(gpa);
 
-    var block: std.ArrayList(u8) = .empty;
-    defer block.deinit(gpa);
+    // Join lines into paragraphs first: telling a heading from a running page
+    // header needs to see what follows it.
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var blocks: std.ArrayList([]const u8) = .empty;
 
+    var block: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (true) {
         const maybe = lines.next();
         const line = if (maybe) |l| std.mem.trim(u8, l, " \t\r") else "";
         if (maybe == null or line.len == 0) {
-            if (block.items.len > 0) try considerTrent(gpa, &out, block.items, &known, &heading);
+            if (block.items.len > 0) try blocks.append(arena, try squash(arena, block.items));
             block.clearRetainingCapacity();
             if (maybe == null) break;
             continue;
@@ -360,11 +336,47 @@ pub fn trent(gpa: Allocator, raw_text: []const u8, dr_text: []const u8) ![]u8 {
         {
             _ = block.pop();
         } else if (block.items.len > 0) {
-            try block.append(gpa, ' ');
+            try block.append(arena, ' ');
         }
-        try block.appendSlice(gpa, line);
+        try block.appendSlice(arena, line);
+    }
+
+    for (blocks.items, 0..) |b, i| {
+        if (isCapsLine(b) and !isRunningHeader(b, blocks.items[i + 1 ..])) {
+            try noteHeading(gpa, b, &known, &heading);
+        }
+        try considerTrent(gpa, &out, b, &known, &heading);
     }
     return out.toOwnedSlice(gpa);
+}
+
+/// A short line without lowercase letters: a heading or a page header.
+fn isCapsLine(s: []const u8) bool {
+    if (s.len < 8 or s.len > 90) return false;
+    var letters: usize = 0;
+    for (s) |c| {
+        if (std.ascii.isLower(c)) return false;
+        if (std.ascii.isUpper(c)) letters += 1;
+    }
+    return letters * 2 > s.len;
+}
+
+/// Page headers repeat the chapter title at the top of a page. They carry a
+/// page number (often misread) or interrupt a sentence.
+fn isRunningHeader(s: []const u8, following: []const []const u8) bool {
+    for (s) |c| {
+        if (std.ascii.isDigit(c)) return true;
+    }
+    if (std.mem.startsWith(u8, s, "IN GENERAL")) return true;
+    for (following[0..@min(following.len, 8)]) |next| {
+        // What follows a later title says nothing about this one.
+        if (isCapsLine(next)) return false;
+        if (next.len < 40) continue;
+        var has_lower = false;
+        for (next) |c| has_lower = has_lower or std.ascii.isLower(c);
+        if (has_lower) return std.ascii.isLower(next[0]);
+    }
+    return false;
 }
 
 fn freeKeys(gpa: Allocator, m: *std.StringHashMap(void)) void {
@@ -431,16 +443,19 @@ fn allKnown(s: []const u8, known: *std.StringHashMap(void)) bool {
     return true;
 }
 
-/// ALL-CAPS block such as "HUMILITY AND POVERTY OF CHRIST" -> remember as title.
-fn noteHeading(gpa: Allocator, s: []const u8, known: *std.StringHashMap(void), heading: *std.ArrayList(u8)) !void {
-    if (s.len < 8 or s.len > 90) return;
+/// Remember a section title such as "HUMILITY AND POVERTY OF CHRIST". A title
+/// that cannot be read, or a new chapter, clears the old one: a quote with no
+/// section is better than one under the wrong section.
+fn noteHeading(gpa: Allocator, caps: []const u8, known: *std.StringHashMap(void), heading: *std.ArrayList(u8)) !void {
+    const s = std.mem.trim(u8, caps, "\" ");
+    heading.clearRetainingCapacity();
     for (s) |c| {
-        if (std.ascii.isLower(c)) return;
         if (!(std.ascii.isUpper(c) or c == ' ' or c == '-' or c == ',')) return;
     }
     if (!allKnown(s, known)) return;
-    if (std.mem.startsWith(u8, s, "ARTICLE") or std.mem.startsWith(u8, s, "PART") or std.mem.startsWith(u8, s, "CHAPTER")) return;
-    heading.clearRetainingCapacity();
+    for ([_][]const u8{ "ARTICLE", "PART", "CHAPTER" }) |w| {
+        if (std.mem.startsWith(u8, s, w)) return;
+    }
     var start_of_word = true;
     for (s) |c| {
         try heading.append(gpa, if (start_of_word) c else std.ascii.toLower(c));
@@ -448,12 +463,17 @@ fn noteHeading(gpa: Allocator, s: []const u8, known: *std.StringHashMap(void), h
     }
 }
 
-fn considerTrent(gpa: Allocator, out: *Quotes, raw: []const u8, known: *std.StringHashMap(void), heading: *std.ArrayList(u8)) !void {
-    if (raw.len < 6) return;
-    const s = try squash(gpa, raw);
-    defer gpa.free(s);
-    try noteHeading(gpa, s, known, heading);
-    if (s.len < 120) return;
+/// Punctuation that only comes from a misread page.
+fn hasOcrDamage(s: []const u8) bool {
+    if (std.mem.count(u8, s, "\"") % 2 != 0) return true;
+    if (std.mem.count(u8, s, "(") != std.mem.count(u8, s, ")")) return true;
+    for ([_][]const u8{ " ?", " !", " ;", " :", " ,", " . ", ".?", "?.", ",.", ".,", ";?", ",,", "''", "--" }) |bad| {
+        if (std.mem.indexOf(u8, s, bad) != null) return true;
+    }
+    return false;
+}
+
+fn considerTrent(gpa: Allocator, out: *Quotes, s: []const u8, known: *std.StringHashMap(void), heading: *std.ArrayList(u8)) !void {
     if (s.len < 120) return;
     if (!std.ascii.isUpper(s[0]) or !std.ascii.isLower(s[1])) return;
 
@@ -466,8 +486,7 @@ fn considerTrent(gpa: Allocator, out: *Quotes, raw: []const u8, known: *std.Stri
     if (!allKnown(s, known)) return;
 
     const clipped = clipToSentence(s, 120, 650) orelse return;
-    const last = clipped[clipped.len - 1];
-    if (last != '.' and last != '?' and last != '!') return;
+    if (hasOcrDamage(clipped)) return;
     const ref = if (heading.items.len > 0)
         try std.fmt.allocPrint(gpa, "Catechism of the Council of Trent: {s}", .{heading.items})
     else
@@ -498,38 +517,234 @@ pub fn cccPageNames(gpa: Allocator, index_html: []const u8) ![][]const u8 {
     return names.toOwnedSlice(gpa);
 }
 
-/// Extract numbered paragraphs from one Vatican IntraText page.
-/// Paragraphs look like `<p class=MsoNormal>12\nText ...</p>`.
-pub fn cccPage(gpa: Allocator, html: []const u8, out: *Quotes) !void {
-    const open = "<p class=MsoNormal>";
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, html, pos, open)) |i| {
-        const body_start = i + open.len;
-        const end = std.mem.indexOfPos(u8, html, body_start, "</p>") orelse break;
-        pos = end + 4;
-        const body = html[body_start..end];
+const last_paragraph = 2865;
 
-        // Paragraph number is the first token, followed by a newline.
+/// Extracts the numbered paragraphs from Vatican IntraText pages, which must
+/// be given in order.
+///
+/// A paragraph starts with a block `<p ...>` whose text begins with its number.
+/// Numbers only increase, which tells them from numbered lists. A paragraph
+/// that stops mid-sentence ("St. Augustine says:") continues in the quotation
+/// blocks that follow.
+pub const Ccc = struct {
+    /// The number of the last paragraph seen.
+    last: u32 = 0,
+    /// How many different paragraphs were found, kept or not.
+    found: usize = 0,
+    text: std.ArrayList(u8) = .empty,
+    open: bool = false,
+
+    pub fn deinit(c: *Ccc, gpa: Allocator) void {
+        c.text.deinit(gpa);
+    }
+
+    pub fn page(c: *Ccc, gpa: Allocator, html: []const u8, out: *Quotes) !void {
+        var pos: usize = 0;
+        while (std.ascii.findIgnoreCasePos(html, pos, "<p")) |i| {
+            const after = i + 2;
+            if (after >= html.len or (html[after] != '>' and !std.ascii.isWhitespace(html[after]))) {
+                pos = after;
+                continue;
+            }
+            const tag_end = std.mem.indexOfScalarPos(u8, html, after, '>') orelse break;
+            const end = std.ascii.findIgnoreCasePos(html, tag_end, "</p>") orelse break;
+            pos = end + 4;
+            const tag = html[i..tag_end];
+            var body = html[tag_end + 1 .. end];
+            const bold = startsBold(body);
+            const quoted = std.mem.indexOf(u8, tag, "margin-left") != null;
+
+            // A number after a line break starts the next paragraph.
+            while (nextNumberAfterBreak(body, c.last)) |at| {
+                try c.block(gpa, body[0..at], bold, quoted, out);
+                body = body[at..];
+            }
+            try c.block(gpa, body, bold, quoted, out);
+        }
+        try c.flush(gpa, out);
+    }
+
+    fn block(c: *Ccc, gpa: Allocator, html: []const u8, bold: bool, quoted: bool, out: *Quotes) !void {
+        var plain: []const u8 = undefined;
+        const owned = (try htmlToText(gpa, html)) orelse {
+            // Unreadable: better to lose the paragraph than to garble it.
+            c.open = false;
+            return;
+        };
+        defer gpa.free(owned);
+        plain = owned;
+        if (plain.len == 0) return;
+
+        if (c.number(plain)) |n| {
+            try c.flush(gpa, out);
+            try c.start(gpa, n.value, plain[n.len..], out);
+            return;
+        }
+        if (!c.open) return;
+        if (!bold and !isComplete(c.text.items) and (quoted or continues(c.text.items, plain))) {
+            try c.text.append(gpa, ' ');
+            try c.text.appendSlice(gpa, plain);
+        } else {
+            try c.flush(gpa, out);
+        }
+    }
+
+    fn start(c: *Ccc, gpa: Allocator, n: u32, rest: []const u8, out: *Quotes) !void {
+        c.last = n;
+        c.found += 1;
+        c.open = true;
+        c.text.clearRetainingCapacity();
+        // The source sometimes runs the next paragraph into this one.
+        if (n >= 100 and n < last_paragraph) {
+            var buf: [16]u8 = undefined;
+            const marker = try std.fmt.bufPrint(&buf, " {d} ", .{n + 1});
+            if (std.mem.indexOf(u8, rest, marker)) |at| {
+                const next = at + marker.len;
+                if (at > 0 and std.mem.indexOfScalar(u8, ".?!:\"", rest[at - 1]) != null and
+                    next < rest.len and std.ascii.isUpper(rest[next]))
+                {
+                    try c.text.appendSlice(gpa, rest[0..at]);
+                    try c.flush(gpa, out);
+                    return c.start(gpa, n + 1, rest[next..], out);
+                }
+            }
+        }
+        try c.text.appendSlice(gpa, rest);
+    }
+
+    /// The paragraph number `plain` starts with, if it is the next one.
+    fn number(c: *const Ccc, plain: []const u8) ?struct { value: u32, len: usize } {
         var k: usize = 0;
-        while (k < body.len and std.ascii.isDigit(body[k])) k += 1;
-        if (k == 0 or k > 4 or k >= body.len or (body[k] != '\n' and body[k] != '\r')) continue;
-        const n = std.fmt.parseInt(u32, body[0..k], 10) catch continue;
-        if (n < 1 or n > 2865) continue;
+        while (k < plain.len and std.ascii.isDigit(plain[k])) k += 1;
+        if (k == 0 or k > 4 or k >= plain.len or plain[k] != ' ') return null;
+        const n = std.fmt.parseInt(u32, plain[0..k], 10) catch return null;
+        if (!follows(n, c.last)) return null;
+        return .{ .value = n, .len = k + 1 };
+    }
 
-        const plain = try htmlToText(gpa, body[k..]);
-        defer gpa.free(plain);
-        if (plain.len < 60) continue;
-        const clipped = clipToSentence(plain, 100, 650) orelse continue;
-        if (std.mem.indexOfScalar(u8, clipped, '<') != null) continue;
-
-        const ref = try std.fmt.allocPrint(gpa, "CCC \u{a7}{d}", .{n});
+    fn flush(c: *Ccc, gpa: Allocator, out: *Quotes) !void {
+        if (!c.open) return;
+        c.open = false;
+        capitalizeSentences(c.text.items);
+        const clipped = clipOutsideQuotes(c.text.items, 60, 650) orelse return;
+        if (std.mem.indexOfScalar(u8, clipped, '<') != null) return;
+        const ref = try std.fmt.allocPrint(gpa, "CCC \u{a7}{d}", .{c.last});
         defer gpa.free(ref);
         try addQuote(gpa, out, ref, clipped);
     }
+};
+
+/// Like `clipToSentence`, but a shortened text must not stop inside a
+/// quotation. A whole paragraph is left as the source prints it.
+fn clipOutsideQuotes(s: []const u8, min: usize, max: usize) ?[]const u8 {
+    var limit = max;
+    while (clipToSentence(s, min, limit)) |clipped| {
+        if (clipped.len == s.len or std.mem.count(u8, clipped, "\"") % 2 == 0) return clipped;
+        limit = clipped.len - 1;
+    }
+    return null;
 }
 
-/// Strip tags and footnote markers, decode entities, convert Latin-1 to UTF-8.
-fn htmlToText(gpa: Allocator, html: []const u8) ![]u8 {
+/// The pages often print the first word of a sentence as "the", and a few
+/// paragraphs start in lowercase.
+fn capitalizeSentences(s: []u8) void {
+    if (s.len > 0) s[0] = std.ascii.toUpper(s[0]);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, s, pos, " the ")) |i| {
+        pos = i + 1;
+        if (i > 0 and sentenceEnd(s, lastMark(s[0..i]) orelse continue) == i) s[i + 1] = 'T';
+    }
+}
+
+/// The punctuation that `before` ends with, looking past closing quotes.
+fn lastMark(before: []const u8) ?usize {
+    var end = before.len;
+    more: while (true) {
+        for (closers) |c| {
+            if (std.mem.endsWith(u8, before[0..end], c)) {
+                end -= c.len;
+                continue :more;
+            }
+        }
+        break;
+    }
+    return if (end == 0) null else end - 1;
+}
+
+/// Can paragraph `n` come after paragraph `last`? A few may be unreadable.
+fn follows(n: u32, last: u32) bool {
+    if (n < 1 or n > last_paragraph) return false;
+    return last == 0 or (n > last and n <= last + 10);
+}
+
+fn isComplete(s: []const u8) bool {
+    return s.len > 0 and sentenceEnd(s, lastPunctuation(s) orelse return false) == s.len;
+}
+
+/// Is the unindented block `next` the rest of the unfinished `text`?
+fn continues(text: []const u8, next: []const u8) bool {
+    // A sentence split between two blocks.
+    if (std.ascii.isLower(next[0])) return true;
+    // A quotation or list that was announced.
+    const announced = std.mem.endsWith(u8, text, ":");
+    return announced and std.mem.indexOfScalar(u8, "\"'[-", next[0]) != null;
+}
+
+fn lastPunctuation(s: []const u8) ?usize {
+    return std.mem.lastIndexOfAny(u8, s, ".?!");
+}
+
+fn startsBold(body: []const u8) bool {
+    var rest = std.mem.trimStart(u8, body, " \r\n\t");
+    while (rest.len > 1 and rest[0] == '<') {
+        if (std.ascii.startsWithIgnoreCase(rest, "<b>") or std.ascii.startsWithIgnoreCase(rest, "<b ")) return true;
+        const close = std.mem.indexOfScalar(u8, rest, '>') orelse return false;
+        rest = std.mem.trimStart(u8, rest[close + 1 ..], " \r\n\t");
+    }
+    return false;
+}
+
+/// Where `<br>` is followed by the number of the paragraph after `last`.
+fn nextNumberAfterBreak(body: []const u8, last: u32) ?usize {
+    if (last == 0) return null;
+    var pos: usize = 0;
+    while (std.ascii.findIgnoreCasePos(body, pos, "<br")) |i| {
+        const close = std.mem.indexOfScalarPos(u8, body, i, '>') orelse return null;
+        pos = close + 1;
+        var at = pos;
+        while (at < body.len and std.ascii.isWhitespace(body[at])) at += 1;
+        var end = at;
+        while (end < body.len and std.ascii.isDigit(body[end])) end += 1;
+        if (end == at or end >= body.len or !std.ascii.isWhitespace(body[end])) continue;
+        const n = std.fmt.parseInt(u32, body[at..end], 10) catch continue;
+        if (n == last + 1) return at;
+    }
+    return null;
+}
+
+/// Extract the paragraphs of a single page.
+pub fn cccPage(gpa: Allocator, html: []const u8, out: *Quotes) !void {
+    var c: Ccc = .{};
+    defer c.deinit(gpa);
+    try c.page(gpa, html, out);
+}
+
+/// Tags that separate words. Others, such as `<i>`, can sit inside a word or
+/// before a comma, and must not add a space.
+fn isBreakingTag(tag: []const u8) bool {
+    var name = tag[1..];
+    if (name.len > 0 and name[0] == '/') name = name[1..];
+    var n: usize = 0;
+    while (n < name.len and std.ascii.isAlphanumeric(name[n])) n += 1;
+    for ([_][]const u8{ "br", "p", "div", "tr", "td", "li", "ul", "ol", "blockquote", "table", "hr" }) |t| {
+        if (std.ascii.eqlIgnoreCase(name[0..n], t)) return true;
+    }
+    return false;
+}
+
+/// Strip tags and footnote markers, decode entities, convert Windows-1252
+/// bytes to UTF-8. Returns null if a character cannot be decoded.
+fn htmlToText(gpa: Allocator, html: []const u8) !?[]u8 {
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(gpa);
 
@@ -537,54 +752,110 @@ fn htmlToText(gpa: Allocator, html: []const u8) ![]u8 {
     while (i < html.len) {
         const c = html[i];
         if (c == '<') {
-            if (std.mem.startsWith(u8, html[i..], "<sup>")) {
+            const close = std.mem.indexOfScalarPos(u8, html, i, '>') orelse break;
+            const tag = html[i .. close + 1];
+            if (std.ascii.startsWithIgnoreCase(tag, "<sup") and (tag.len == 5 or std.ascii.isWhitespace(tag[4]))) {
                 // drop footnote reference entirely
-                i = if (std.mem.indexOfPos(u8, html, i, "</sup>")) |e| e + 6 else html.len;
+                i = if (std.ascii.findIgnoreCasePos(html, i, "</sup>")) |e| e + 6 else html.len;
                 continue;
             }
-            i = if (std.mem.indexOfScalarPos(u8, html, i, '>')) |e| e + 1 else html.len;
-            try raw.append(gpa, ' ');
+            if (isBreakingTag(tag)) try raw.append(gpa, ' ');
+            i = close + 1;
         } else if (c == '&') {
-            const semi = std.mem.indexOfScalarPos(u8, html, i, ';');
-            if (semi != null and semi.? - i <= 8) {
-                try appendEntity(gpa, &raw, html[i + 1 .. semi.?]);
-                i = semi.? + 1;
+            var end = i + 1;
+            while (end < html.len and end - i <= 10 and (std.ascii.isAlphanumeric(html[end]) or html[end] == '#')) end += 1;
+            if (end > i + 1 and end < html.len and html[end] == ';') {
+                if (!try appendEntity(gpa, &raw, html[i + 1 .. end])) return null;
+                i = end + 1;
             } else {
                 try raw.append(gpa, '&');
                 i += 1;
             }
         } else if (c >= 0x80) {
-            // The Vatican pages are ISO-8859-1.
-            try raw.append(gpa, 0xC0 | (c >> 6));
-            try raw.append(gpa, 0x80 | (c & 0x3F));
+            // The pages are ISO-8859-1; browsers read it as Windows-1252.
+            try appendCodepoint(gpa, &raw, if (c < 0xA0) windows1252[c - 0x80] else c);
             i += 1;
         } else {
             try raw.append(gpa, c);
             i += 1;
         }
     }
-    return squash(gpa, raw.items);
+    return try squash(gpa, raw.items);
 }
 
-fn appendEntity(gpa: Allocator, out: *std.ArrayList(u8), name: []const u8) !void {
+/// Characters for bytes 0x80-0x9F; zero where there is none.
+const windows1252 = [32]u21{
+    0x20AC, 0,      0x201A, 0x192,  0x201E, 0x2026, 0x2020, 0x2021,
+    0x2C6,  0x2030, 0x160,  0x2039, 0x152,  0,      0x17D,  0,
+    0,      0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x2DC,  0x2122, 0x161,  0x203A, 0x153,  0,      0x17E,  0x178,
+};
+
+/// Control characters are left out.
+fn appendCodepoint(gpa: Allocator, out: *std.ArrayList(u8), cp: u21) !void {
+    if (cp == 0 or (cp < 0x20 and cp != '\t' and cp != '\n' and cp != '\r') or (cp >= 0x7F and cp <= 0x9F)) return;
+    var b: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &b) catch return;
+    try out.appendSlice(gpa, b[0..n]);
+}
+
+/// Names for U+00C0 to U+00FF, in order.
+const latin1_names = [64][]const u8{
+    "Agrave", "Aacute", "Acirc",  "Atilde", "Auml",   "Aring",  "AElig", "Ccedil",
+    "Egrave", "Eacute", "Ecirc",  "Euml",   "Igrave", "Iacute", "Icirc", "Iuml",
+    "ETH",    "Ntilde", "Ograve", "Oacute", "Ocirc",  "Otilde", "Ouml",  "times",
+    "Oslash", "Ugrave", "Uacute", "Ucirc",  "Uuml",   "Yacute", "THORN", "szlig",
+    "agrave", "aacute", "acirc",  "atilde", "auml",   "aring",  "aelig", "ccedil",
+    "egrave", "eacute", "ecirc",  "euml",   "igrave", "iacute", "icirc", "iuml",
+    "eth",    "ntilde", "ograve", "oacute", "ocirc",  "otilde", "ouml",  "divide",
+    "oslash", "ugrave", "uacute", "ucirc",  "uuml",   "yacute", "thorn", "yuml",
+};
+
+/// False if the entity is unknown, so that no letter silently disappears.
+fn appendEntity(gpa: Allocator, out: *std.ArrayList(u8), name: []const u8) !bool {
     if (name.len > 1 and name[0] == '#') {
-        const cp = std.fmt.parseInt(u21, name[1..], 10) catch return;
-        var b: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &b) catch return;
-        try out.appendSlice(gpa, b[0..n]);
-        return;
+        const hex = name[1] == 'x' or name[1] == 'X';
+        var cp = std.fmt.parseInt(u21, name[if (hex) 2 else 1..], if (hex) 16 else 10) catch return false;
+        if (cp >= 0x80 and cp <= 0x9F) cp = windows1252[cp - 0x80];
+        try appendCodepoint(gpa, out, cp);
+        return true;
     }
     const table = [_]struct { []const u8, []const u8 }{
-        .{ "quot", "\"" },      .{ "amp", "&" },       .{ "lt", "<" },        .{ "gt", ">" },
-        .{ "nbsp", " " },       .{ "copy", "(c)" },    .{ "rsquo", "'" },     .{ "lsquo", "'" },
-        .{ "ldquo", "\"" },     .{ "rdquo", "\"" },    .{ "mdash", "\u{2014}" }, .{ "ndash", "\u{2013}" },
-        .{ "hellip", "..." },   .{ "eacute", "\u{e9}" }, .{ "egrave", "\u{e8}" }, .{ "agrave", "\u{e0}" },
-        .{ "ecirc", "\u{ea}" }, .{ "ouml", "\u{f6}" }, .{ "uuml", "\u{fc}" },  .{ "auml", "\u{e4}" },
-        .{ "iuml", "\u{ef}" },  .{ "ccedil", "\u{e7}" },
+        .{ "quot", "\"" },      .{ "amp", "&" },          .{ "lt", "<" },
+        .{ "gt", ">" },         .{ "nbsp", " " },         .{ "copy", "(c)" },
+        .{ "apos", "'" },       .{ "rsquo", "'" },        .{ "lsquo", "'" },
+        .{ "ldquo", "\"" },     .{ "rdquo", "\"" },       .{ "laquo", "\u{ab}" },
+        .{ "raquo", "\u{bb}" }, .{ "mdash", "\u{2014}" }, .{ "ndash", "\u{2013}" },
+        .{ "hellip", "..." },   .{ "sect", "\u{a7}" },    .{ "middot", "\u{b7}" },
+        .{ "deg", "\u{b0}" },   .{ "oelig", "\u{153}" },  .{ "OElig", "\u{152}" },
+        .{ "shy", "" },
     };
     for (table) |e| {
-        if (std.mem.eql(u8, e[0], name)) return out.appendSlice(gpa, e[1]);
+        if (std.mem.eql(u8, e[0], name)) {
+            try out.appendSlice(gpa, e[1]);
+            return true;
+        }
     }
+    for (latin1_names, 0xC0..) |n, cp| {
+        if (std.mem.eql(u8, n, name)) {
+            try appendCodepoint(gpa, out, @intCast(cp));
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `s` repeated `n` times (`.text`), for test fixtures.
+fn Repeated(comptime s: []const u8, comptime n: usize) type {
+    return struct {
+        const text = blk: {
+            var out: [s.len * n]u8 = undefined;
+            @setEvalBranchQuota(100_000);
+            for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+            const final = out;
+            break :blk &final;
+        };
+    };
 }
 
 test "douay-rheims verses" {
@@ -612,7 +883,8 @@ test "ccc paragraph" {
     const gpa = std.testing.allocator;
     var out: Quotes = .empty;
     defer out.deinit(gpa);
-    try cccPage(gpa,
+    try cccPage(
+        gpa,
         "<p class=MsoNormal>2\nThis made-up sample paragraph exists only so that the parser has something to read.<font><sup><a>4</a></sup></font> It says &quot;sample&quot;.</p>",
         &out,
     );
@@ -622,26 +894,382 @@ test "ccc paragraph" {
     );
 }
 
-test "words of christ" {
-    const gpa = std.testing.allocator;
-    const src =
-        \\John Chapter 4
+test "listed words are coloured, and only those words" {
+    try expectDr(
+        \\John Chapter 19
         \\
-        \\4:7. There cometh a woman of Samaria, to draw water. Jesus saith to
-        \\her: Give me to drink and let me not be left without any help at all.
+        \\19:26. When Jesus therefore had seen his mother and the disciple standing
+        \\whom he loved, he saith to his mother: Woman, behold thy son.
         \\
-        \\4:9. Then that Samaritan woman saith to him: How dost thou, being a
-        \\Jew, ask of me to drink, who am a Samaritan woman?
+        \\19:27. After that, he saith to the disciple: Behold thy mother. And from
+        \\that hour, the disciple took her to his own.
         \\
-        \\4:10. Jesus answered and said to her: If thou didst know the gift of
-        \\God and who he is that saith to thee.
+    , "John 19:26 (Douay-Rheims)\tWhen Jesus therefore had seen his mother and the disciple standing whom he loved, he saith to his mother: \x01Woman, behold thy son.\x02\n" ++
+        "John 19:27 (Douay-Rheims)\tAfter that, he saith to the disciple: Behold thy mother. And from that hour, the disciple took her to his own.\n");
+}
+
+test "a verse can have several coloured spans" {
+    const got = try markWordsOfChrist(std.testing.allocator, "John 21:19", "And he saith: Follow me.");
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("And he saith: \x01Follow me.\x02", got);
+
+    const two = try markWordsOfChrist(std.testing.allocator, "John 21:15", "x Simon, son of John, lovest thou me more than these? y Feed my lambs. z");
+    defer std.testing.allocator.free(two);
+    try std.testing.expectEqualStrings("x \x01Simon, son of John, lovest thou me more than these?\x02 y \x01Feed my lambs.\x02 z", two);
+}
+
+test "changed text is left uncoloured" {
+    const got = try markWordsOfChrist(std.testing.allocator, "John 19:26", "Woman, see thy son.");
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("Woman, see thy son.", got);
+}
+
+test "the table matches the whole verse name" {
+    try std.testing.expect(hasWordsOfChrist("John 3:16"));
+    try std.testing.expect(!hasWordsOfChrist("John 3:1"));
+    try std.testing.expect(!hasWordsOfChrist("1 John 3:16"));
+}
+
+test "the table lists only Gospel verses" {
+    var lines = std.mem.splitScalar(u8, christ_table, '\n');
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        for ([_][]const u8{ "Matthew ", "Mark ", "Luke ", "John " }) |g| {
+            if (std.mem.startsWith(u8, line, g)) break;
+        } else return error.NotAGospel;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\t"));
+        n += 1;
+    }
+    try std.testing.expect(n > 300);
+}
+
+test "the minimum length ignores red markers, but keeps listed sayings" {
+    // 59 bytes: the devil's words, once kept only because they were red.
+    try expectDr("Luke Chapter 4\n\n4:7. If thou therefore wilt adore before me, all shall be thine.\n", "");
+    // 58 bytes, and listed.
+    try expectDr(
+        "Luke Chapter 6\n\n6:36. Be ye therefore merciful, as your Father also is merciful.\n",
+        "Luke 6:36 (Douay-Rheims)\t\x01Be ye therefore merciful, as your Father also is merciful.\x02\n",
+    );
+}
+
+fn expectDr(src: []const u8, want: []const u8) !void {
+    const out = try douayRheims(std.testing.allocator, src);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(want, out);
+}
+
+fn expectCcc(html: []const u8, want: []const u8) !void {
+    var out: Quotes = .empty;
+    defer out.deinit(std.testing.allocator);
+    try cccPage(std.testing.allocator, html, &out);
+    try std.testing.expectEqualStrings(want, out.items);
+}
+
+test "no red letters outside the Gospels" {
+    // In a Gospel this exact verse would be painted red.
+    try expectDr(
+        "Acts Chapter 9\n\n9:5. Jesus saith to him: I am he whom thou persecutest. It is hard for thee to kick.\n",
+        "Acts 9:5 (Douay-Rheims)\tJesus saith to him: I am he whom thou persecutest. It is hard for thee to kick.\n",
+    );
+}
+
+test "verses outside the length limits are dropped" {
+    try expectDr("Genesis Chapter 1\n\n1:1. Too short.\n\n1:2. " ++ Repeated("long words ", 50).text ++ "\n", "");
+}
+
+fn expectClip(s: []const u8, min: usize, max: usize, want: ?[]const u8) !void {
+    const got = clipToSentence(s, min, max);
+    if (want) |w| try std.testing.expectEqualStrings(w, got orelse return error.NothingClipped) else try std.testing.expectEqual(@as(?[]const u8, null), got);
+}
+
+test "clipToSentence only returns whole sentences within the limits" {
+    try expectClip("Short.", 2, 10, "Short.");
+    try expectClip("A fragment that never ends:", 2, 100, null);
+    try expectClip("One two. Three. Four five six.", 5, 20, "One two. Three.");
+    try expectClip("no sentence end anywhere here", 5, 20, null);
+    try expectClip("He said \"Go.\" Then more", 2, 100, "He said \"Go.\"");
+    try expectClip("Abcdefghi. Next one here.", 2, 10, "Abcdefghi.");
+    try expectClip("Abcdefghij. Next one here.", 2, 10, null);
+}
+
+test "abbreviations, initials and ellipses do not end a sentence" {
+    try expectClip("It is true. So said St. Paul to them all.", 5, 25, "It is true.");
+    try expectClip("It is true. See cf. Mt. Then J. said", 5, 100, "It is true.");
+    try expectClip("It is true. The faith. . . guards it", 5, 100, "It is true.");
+    try expectClip("It is true. the Creed says so. And more", 5, 100, "It is true. the Creed says so.");
+    try expectClip("It is true. The faith. . . the guard", 5, 100, "It is true.");
+}
+
+test "ccc long paragraph is clipped at a sentence" {
+    const first = Repeated("word ", 30).text ++ "end.";
+    try expectCcc("<p class=MsoNormal>7\n" ++ first ++ " " ++ Repeated("More ", 120).text ++ "tail.</p>", "CCC \u{a7}7\tW" ++ first[1..] ++ "\n");
+}
+
+test "ccc Latin-1 bytes and entities become UTF-8" {
+    const pad = " and this made-up ending keeps the sample long enough.";
+    try expectCcc(
+        "<p class=MsoNormal>8\nCaf\xe9 &eacute; &#8217; &amp; &mdash;" ++ pad ++ "</p>",
+        "CCC \u{a7}8\tCaf\u{e9} \u{e9} \u{2019} & \u{2014}" ++ pad ++ "\n",
+    );
+}
+
+test "ccc rejects numbers outside the Catechism" {
+    const body = "\nThis sentence is long enough to be kept as a quote by the parser.</p>";
+    try expectCcc("<p class=MsoNormal>0" ++ body ++ "<p class=MsoNormal>2866" ++ body, "");
+    try expectCcc(
+        "<p class=MsoNormal>2865" ++ body,
+        "CCC \u{a7}2865\tThis sentence is long enough to be kept as a quote by the parser.\n",
+    );
+}
+
+test "ccc page names" {
+    const names = try cccPageNames(std.testing.allocator, "<a href=\"__P2.HTM\"></a> __PA.HTM __P2.HTM __P3.TXT __P../x.HTM");
+    defer std.testing.allocator.free(names);
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+    try std.testing.expectEqualStrings("__P2.HTM", names[0]);
+    try std.testing.expectEqualStrings("__PA.HTM", names[1]);
+}
+
+const trent_words = "the grace of this holy sacrament is given to all who receive it with faith and love ";
+
+fn expectTrent(raw: []const u8, want: []const u8) !void {
+    // The second argument stands for the Bible: the list of trusted words.
+    const out = try trent(std.testing.allocator, raw, trent_words);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(want, out);
+}
+
+test "trent keeps clean prose under its heading" {
+    const text = "The grace of this holy sacrament is given to all who receive it with faith and love, " ++
+        "and it is given to all who receive it with love and faith.";
+    try expectTrent(
+        "THE HOLY SACRAMENT\n\n" ++ text ++ "\n",
+        "Catechism of the Council of Trent: The Holy Sacrament\t" ++ text ++ "\n",
+    );
+    try expectTrent(text, "Catechism of the Council of Trent\t" ++ text ++ "\n");
+}
+
+test "trent joins hyphenated words and straightens curly quotes" {
+    try expectTrent(
+        "The grace of this holy sacra-\nment is given to all who receive it with faith and love, " ++
+            "and it is given to all who receive it with \u{201C}love\u{201D} and faith.\n",
+        "Catechism of the Council of Trent\tThe grace of this holy sacrament is given to all who receive it with faith and love, " ++
+            "and it is given to all who receive it with \"love\" and faith.\n",
+    );
+}
+
+test "trent drops paragraphs with OCR errors or footnote numbers" {
+    const start = "The grace of this holy sacrament is given to all who receive it with faith and love, and it is given to all who receive it with ";
+    try expectTrent(start ++ "lcve and faith.\n", "");
+    try expectTrent(start ++ "love 12 and faith.\n", "");
+}
+
+test "numbered books are recognised" {
+    try expectDr(
+        "Ruth Chapter 1\n\n1 Kings Chapter 1\n\n1:1. There was a man of Ramathaimsophim, of Mount Ephraim, and his name was Elcana.\n",
+        "1 Kings 1:1 (Douay-Rheims)\tThere was a man of Ramathaimsophim, of Mount Ephraim, and his name was Elcana.\n",
+    );
+}
+
+test "chapter headers" {
+    try std.testing.expectEqualStrings("Canticle of Canticles", parseChapterHeader("Canticle of Canticles Chapter 8").?);
+    try std.testing.expectEqualStrings("4 Kings", parseChapterHeader("4 Kings Chapter 25").?);
+    for ([_][]const u8{
+        "1:1. As is told in Kings Chapter 3",
+        "29 Kings Chapter 1",
+        "5 Kings Chapter 1",
+        "See, in the next. Chapter 2",
+        "Genesis Chapter one",
+    }) |line| try std.testing.expectEqual(@as(?[]const u8, null), parseChapterHeader(line));
+}
+
+test "the First Epistle of John is not treated as the Gospel" {
+    try expectDr(
+        "John Chapter 1\n\n1 John Chapter 4\n\n4:7. Jesus saith to him: I am he whom thou persecutest. It is hard for thee to kick.\n",
+        "1 John 4:7 (Douay-Rheims)\tJesus saith to him: I am he whom thou persecutest. It is hard for thee to kick.\n",
+    );
+}
+
+test "the high priest's words are not red" {
+    const out = try douayRheims(std.testing.allocator,
+        \\Matthew Chapter 26
         \\
-        \\4:14. But the water that I will give him shall become in him a fountain.
+        \\26:63. But Jesus held his peace. And the high priest said to him: I
+        \\adjure thee by the living God, that thou tell us if thou be the Christ
+        \\the Son of God.
         \\
-    ;
-    const out = try douayRheims(gpa, src);
-    defer gpa.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "her: \x01Give me to drink") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "saith to him: How dost") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\x01But the water that I will give him") != null);
+    );
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "I adjure thee") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out, '\x01') == null);
+}
+
+test "footnotes with attributes or capitals are removed" {
+    const text = "This sentence is long enough to be kept as a quote by the parser.";
+    try expectCcc("<p class=MsoNormal>9\n" ++ text ++ "<sup class=a>99</sup><SUP><a>7</a></SUP></p>", "CCC \u{a7}9\t" ++ text ++ "\n");
+}
+
+const filler = "this made-up filler keeps the sample paragraph long enough.";
+
+test "paragraph numbers are found behind any markup" {
+    try expectCcc(
+        "<p class=MsoNormal><i>44\nAnd " ++ filler ++ "</i></p>" ++
+            "<P class=MsoNormal>45 And " ++ filler ++ "</P>" ++
+            "<p class=MsoNormal style='margin-left:35.4pt'>46 And " ++ filler ++ "</p>",
+        "CCC \u{a7}44\t" ++ "And " ++ filler ++ "\n" ++ "CCC \u{a7}45\t" ++ "And " ++ filler ++ "\n" ++ "CCC \u{a7}46\t" ++ "And " ++ filler ++ "\n",
+    );
+}
+
+test "a paragraph continues in the quotation that follows it" {
+    try expectCcc(
+        "<p class=MsoNormal>102\nThis invented sample paragraph stops before its quotation, which reads:<sup>64</sup></p>" ++
+            "<p class=MsoNormal style='margin-left:35.4pt'>a first made-up line of the sample,</p>" ++
+            "<p class=MsoNormal style='margin-left:35.4pt'>and then a second one.</p>" ++
+            "<p class=MsoNormal style='margin-left:35.4pt'>A further block, which is not needed.</p>",
+        "CCC \u{a7}102\t" ++ "This invented sample paragraph stops before its quotation, which reads: " ++
+            "a first made-up line of the sample, and then a second one.\n",
+    );
+}
+
+test "a heading ends a paragraph, which is cut back to a whole sentence" {
+    const first = "This first sentence is long enough to be kept on its own as a quote.";
+    try expectCcc(
+        "<p class=MsoNormal>7\n" ++ first ++ " As the creed says:</p><p class=MsoNormal><b>IN BRIEF</b></p>" ++
+            "<p class=MsoNormal style='margin-left:35.4pt'>Not part of it.</p>",
+        "CCC \u{a7}7\t" ++ first ++ "\n",
+    );
+    try expectCcc("<p class=MsoNormal>7\nThis one never reaches an ending and so there is nothing that can be kept:</p>", "");
+}
+
+test "a sentence split between two blocks is joined" {
+    try expectCcc(
+        "<p class=MsoNormal>2069 This invented sample sentence was cut in two by the page, so its halves</p>" ++
+            "<p class=MsoNormal>belong together again.</p>",
+        "CCC \u{a7}2069\tThis invented sample sentence was cut in two by the page, so its halves belong together again.\n",
+    );
+}
+
+test "a sentence printed with a lowercase the is capitalized" {
+    try expectCcc(
+        "<p class=MsoNormal>8\nThis is the first invented sample sentence. the second one follows. . . the end of it.</p>",
+        "CCC \u{a7}8\tThis is the first invented sample sentence. The second one follows. . . the end of it.\n",
+    );
+}
+
+test "a shortened paragraph does not stop inside a quotation" {
+    const first = "This first sentence is long enough to be kept on its own as a quote.";
+    const long = Repeated("And so on and on. ", 40).text;
+    try expectCcc(
+        "<p class=MsoNormal>7\n" ++ first ++ " He said: \"Go now. " ++ long ++ "\"</p>",
+        "CCC \u{a7}7\t" ++ first ++ "\n",
+    );
+    // A whole paragraph with a stray mark in the source stays as printed.
+    try expectCcc("<p class=MsoNormal>7\n" ++ first ++ " \"Go now.</p>", "CCC \u{a7}7\t" ++ first ++ " \"Go now.\n");
+}
+
+test "a paragraph printed with a lowercase start is capitalized" {
+    try expectCcc(
+        "<p class=MsoNormal>268\nthis invented sample paragraph was typed without its first capital letter.</p>",
+        "CCC \u{a7}268\tThis invented sample paragraph was typed without its first capital letter.\n",
+    );
+}
+
+test "numbered lists are not paragraphs" {
+    try expectCcc(
+        "<p class=MsoNormal>2051 And " ++ filler ++ "</p><p class=MsoNormal>1 This is an item in a numbered list and not a paragraph of its own.</p>" ++
+            "<p class=MsoNormal>2052 And " ++ filler ++ "</p>",
+        "CCC \u{a7}2051\t" ++ "And " ++ filler ++ "\n" ++ "CCC \u{a7}2052\t" ++ "And " ++ filler ++ "\n",
+    );
+}
+
+test "paragraphs run together in the source are separated" {
+    try expectCcc(
+        "<p class=MsoNormal><i>2076 And " ++ filler ++ " 2077 The " ++ filler ++ "<br>\n2078\nAnd " ++ filler ++ "</i></p>",
+        "CCC \u{a7}2076\t" ++ "And " ++ filler ++ "\n" ++ "CCC \u{a7}2077\t" ++ "The " ++ filler ++ "\n" ++ "CCC \u{a7}2078\t" ++ "And " ++ filler ++ "\n",
+    );
+}
+
+test "inline tags add no space, line breaks do" {
+    try expectCcc(
+        "<p class=MsoNormal>8\nThe <i>Credo</i>, or <b>Cre</b>ed,<br>and " ++ filler ++ "</p>",
+        "CCC \u{a7}8\t" ++ "The Credo, or Creed, and " ++ filler ++ "\n",
+    );
+}
+
+test "a paragraph with an unknown character is dropped, not garbled" {
+    try expectCcc("<p class=MsoNormal>8\nCaf&unknown; and " ++ filler ++ "</p>", "");
+    try expectCcc("<p class=MsoNormal>8\n&iacute;&#xE9; and " ++ filler ++ "</p>", "CCC \u{a7}8\t" ++ "\u{ed}\u{e9} and " ++ filler ++ "\n");
+}
+
+test "control characters never reach a quote" {
+    try expectCcc(
+        "<p class=MsoNormal>8\nA&#27;]0;x&#7;B&#1;C\x1bD&#155;E and " ++ filler ++ "</p>",
+        "CCC \u{a7}8\t" ++ "A]0;xBCD\u{203a}E and " ++ filler ++ "\n",
+    );
+    try expectDr(
+        "Genesis Chapter 1\n\n1:1. In the \x1b[2J\x01beginning \xc2\x9b God created heaven, and earth, and all things.\n",
+        "Genesis 1:1 (Douay-Rheims)\tIn the [2Jbeginning God created heaven, and earth, and all things.\n",
+    );
+}
+
+test "custom quote files are cleaned" {
+    var line: usize = 0;
+    const out = try customQuotes(std.testing.allocator, "# notes\r\n\r\nSt. X\tPray\x1b[2J \x01always.\r\n", &line);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("St. X\tPray[2J always.\n", out);
+}
+
+test "a bad line in a custom file is reported" {
+    for ([_][]const u8{ "A\tgood.\nno tab here\n", "A\tgood.\n\ttext only\n", "A\tgood.\nref only\t \n" }) |text| {
+        var line: usize = 0;
+        try std.testing.expectError(error.BadLine, customQuotes(std.testing.allocator, text, &line));
+        try std.testing.expectEqual(@as(usize, 2), line);
+    }
+}
+
+test "a verse with no space after its number is read" {
+    try expectDr(
+        "1 Timothy Chapter 2\n\n2:13.For Adam was first formed; then Eve. And Adam was not seduced.\n",
+        "1 Timothy 2:13 (Douay-Rheims)\tFor Adam was first formed; then Eve. And Adam was not seduced.\n",
+    );
+}
+
+test "nothing after the end of the Bible is read" {
+    try expectDr(
+        "*** END OF THE PROJECT GUTENBERG EBOOK ***\nGenesis Chapter 1\n\n1:1. In the beginning God created heaven, and earth, and all things.\n",
+        "",
+    );
+}
+
+const trent_body = "The grace of this holy sacrament is given to all who receive it with faith and love, " ++
+    "and it is given to all who receive it with love and faith.";
+
+test "trent page headers do not become section titles" {
+    const want = "Catechism of the Council of Trent: The Holy Sacrament\t" ++ trent_body ++ "\n";
+    // With a page number, "IN GENERAL ...", or in the middle of a sentence.
+    for ([_][]const u8{ "98 THE GRACE", "IN GENERAL US", "THE HOLY GRACE" }) |header| {
+        const raw = try std.mem.concat(std.testing.allocator, u8, &.{
+            "THE HOLY SACRAMENT\n\n", header, "\n\nto all who receive it with faith and love, and it is given to all\n\n", trent_body, "\n",
+        });
+        defer std.testing.allocator.free(raw);
+        try expectTrent(raw, want);
+    }
+}
+
+test "an unreadable title or a new chapter clears the old title" {
+    for ([_][]const u8{ "THE HOLY ZZQX GRACE", "ARTICLE THE HOLY" }) |title| {
+        const raw = try std.mem.concat(std.testing.allocator, u8, &.{ "THE HOLY SACRAMENT\n\n", title, "\n\n", trent_body, "\n" });
+        defer std.testing.allocator.free(raw);
+        try expectTrent(raw, "Catechism of the Council of Trent\t" ++ trent_body ++ "\n");
+    }
+}
+
+test "trent paragraphs with damaged punctuation are dropped" {
+    for ([_][]const u8{ " \"love.", " ?\" love.", " love.?", " (love.", " love ; and faith." }) |end| {
+        const raw = try std.mem.concat(std.testing.allocator, u8, &.{ trent_body[0 .. trent_body.len - " faith.".len], end, "\n" });
+        defer std.testing.allocator.free(raw);
+        try expectTrent(raw, "");
+    }
 }

@@ -68,8 +68,9 @@ fn squash(gpa: Allocator, s: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// Closing quotation marks and brackets that may follow a full stop.
-const closers = [_][]const u8{ "\"", "'", ")", "]", "\u{2019}", "\u{201D}" };
+/// Closing quotation marks and brackets that may follow a full stop. Latin
+/// pages put a space before a closing guillemet.
+const closers = [_][]const u8{ "\"", "'", ")", "]", "\u{2019}", "\u{201D}", " \u{bb}", "\u{bb}" };
 
 /// Words whose full stop does not end a sentence. Single capitals (initials,
 /// "A.D.") are treated the same way.
@@ -527,6 +528,9 @@ const last_paragraph = 2865;
 /// that stops mid-sentence ("St. Augustine says:") continues in the quotation
 /// blocks that follow.
 pub const Ccc = struct {
+    /// The pages of the Latin typical edition, which are marked up differently:
+    /// quotations are in `<blockquote>`, and quotes are `<<guillemets>>`.
+    latin: bool = false,
     /// The number of the last paragraph seen.
     last: u32 = 0,
     /// How many different paragraphs were found, kept or not.
@@ -540,6 +544,7 @@ pub const Ccc = struct {
 
     pub fn page(c: *Ccc, gpa: Allocator, html: []const u8, out: *Quotes) !void {
         var pos: usize = 0;
+        var blockquotes: BlockquoteDepth = .{ .html = html };
         while (std.ascii.findIgnoreCasePos(html, pos, "<p")) |i| {
             const after = i + 2;
             if (after >= html.len or (html[after] != '>' and !std.ascii.isWhitespace(html[after]))) {
@@ -552,7 +557,8 @@ pub const Ccc = struct {
             const tag = html[i..tag_end];
             var body = html[tag_end + 1 .. end];
             const bold = startsBold(body);
-            const quoted = std.mem.indexOf(u8, tag, "margin-left") != null;
+            const quoted = std.mem.indexOf(u8, tag, "margin-left") != null or
+                (c.latin and blockquotes.at(i) > 0);
 
             // A number after a line break starts the next paragraph.
             while (nextNumberAfterBreak(body, c.last)) |at| {
@@ -581,7 +587,9 @@ pub const Ccc = struct {
             return;
         }
         if (!c.open) return;
-        if (!bold and !isComplete(c.text.items) and (quoted or continues(c.text.items, plain))) {
+        // In the Latin pages a quoted hymn runs over several blocks.
+        const unfinished = !isComplete(c.text.items) or (c.latin and hasOpenGuillemet(c.text.items));
+        if (!bold and unfinished and (quoted or continues(c.text.items, plain))) {
             try c.text.append(gpa, ' ');
             try c.text.appendSlice(gpa, plain);
         } else {
@@ -616,8 +624,11 @@ pub const Ccc = struct {
     fn number(c: *const Ccc, plain: []const u8) ?struct { value: u32, len: usize } {
         var k: usize = 0;
         while (k < plain.len and std.ascii.isDigit(plain[k])) k += 1;
-        if (k == 0 or k > 4 or k >= plain.len or plain[k] != ' ') return null;
+        if (k == 0 or k > 4 or k >= plain.len) return null;
         const n = std.fmt.parseInt(u32, plain[0..k], 10) catch return null;
+        // A few Latin paragraphs are printed "146. Sic Abraham".
+        if (c.latin and plain[k] == '.') k += 1;
+        if (k >= plain.len or plain[k] != ' ') return null;
         if (!follows(n, c.last)) return null;
         return .{ .value = n, .len = k + 1 };
     }
@@ -625,10 +636,11 @@ pub const Ccc = struct {
     fn flush(c: *Ccc, gpa: Allocator, out: *Quotes) !void {
         if (!c.open) return;
         c.open = false;
-        capitalizeSentences(c.text.items);
+        if (c.latin) closeUpGuillemets(&c.text) else capitalizeSentences(c.text.items);
         const clipped = clipOutsideQuotes(c.text.items, 60, 650) orelse return;
         if (std.mem.indexOfScalar(u8, clipped, '<') != null) return;
-        const ref = try std.fmt.allocPrint(gpa, "CCC \u{a7}{d}", .{c.last});
+        const name = if (c.latin) "CCE" else "CCC";
+        const ref = try std.fmt.allocPrint(gpa, "{s} \u{a7}{d}", .{ name, c.last });
         defer gpa.free(ref);
         try addQuote(gpa, out, ref, clipped);
     }
@@ -639,10 +651,32 @@ pub const Ccc = struct {
 fn clipOutsideQuotes(s: []const u8, min: usize, max: usize) ?[]const u8 {
     var limit = max;
     while (clipToSentence(s, min, limit)) |clipped| {
-        if (clipped.len == s.len or std.mem.count(u8, clipped, "\"") % 2 == 0) return clipped;
+        const balanced = std.mem.count(u8, clipped, "\"") % 2 == 0 and
+            std.mem.count(u8, clipped, "\u{ab}") == std.mem.count(u8, clipped, "\u{bb}");
+        if (clipped.len == s.len or balanced) return clipped;
         limit = clipped.len - 1;
     }
     return null;
+}
+
+fn hasOpenGuillemet(s: []const u8) bool {
+    return std.mem.count(u8, s, "\u{ab}") > std.mem.count(u8, s, "\u{bb}");
+}
+
+/// The Latin pages print spaces inside guillemets, which would let a line end
+/// right after an opening mark.
+fn closeUpGuillemets(text: *std.ArrayList(u8)) void {
+    var kept: usize = 0;
+    const s = text.items;
+    for (s, 0..) |ch, i| {
+        if (ch == ' ') {
+            if (std.mem.endsWith(u8, s[0..kept], "\u{ab}")) continue;
+            if (std.mem.startsWith(u8, s[i + 1 ..], "\u{bb}")) continue;
+        }
+        s[kept] = ch;
+        kept += 1;
+    }
+    text.shrinkRetainingCapacity(kept);
 }
 
 /// The pages often print the first word of a sentence as "the", and a few
@@ -687,8 +721,29 @@ fn continues(text: []const u8, next: []const u8) bool {
     if (std.ascii.isLower(next[0])) return true;
     // A quotation or list that was announced.
     const announced = std.mem.endsWith(u8, text, ":");
-    return announced and std.mem.indexOfScalar(u8, "\"'[-", next[0]) != null;
+    return announced and (std.mem.indexOfScalar(u8, "\"'[-", next[0]) != null or
+        std.mem.startsWith(u8, next, "\u{ab}"));
 }
+
+/// How many `<blockquote>` elements are open at a position. Positions must be
+/// asked for in increasing order.
+const BlockquoteDepth = struct {
+    html: []const u8,
+    pos: usize = 0,
+    depth: usize = 0,
+
+    fn at(d: *BlockquoteDepth, end: usize) usize {
+        while (std.ascii.findIgnoreCasePos(d.html[0..end], d.pos, "blockquote")) |i| {
+            d.pos = i + "blockquote".len;
+            if (i >= 2 and std.mem.eql(u8, d.html[i - 2 .. i], "</")) {
+                d.depth -|= 1;
+            } else if (i >= 1 and d.html[i - 1] == '<') {
+                d.depth += 1;
+            }
+        }
+        return d.depth;
+    }
+};
 
 fn lastPunctuation(s: []const u8) ?usize {
     return std.mem.lastIndexOfAny(u8, s, ".?!");
@@ -1173,6 +1228,46 @@ test "a paragraph printed with a lowercase start is capitalized" {
     try expectCcc(
         "<p class=MsoNormal>268\nthis invented sample paragraph was typed without its first capital letter.</p>",
         "CCC \u{a7}268\tThis invented sample paragraph was typed without its first capital letter.\n",
+    );
+}
+
+fn expectLatinCcc(html: []const u8, want: []const u8) !void {
+    var c: Ccc = .{ .latin = true };
+    defer c.deinit(std.testing.allocator);
+    var out: Quotes = .empty;
+    defer out.deinit(std.testing.allocator);
+    try c.page(std.testing.allocator, html, &out);
+    try std.testing.expectEqualStrings(want, out.items);
+}
+
+test "latin ccc: numbers in bold, with or without a full stop" {
+    const text = "Haec sententia ficta est ut lector aliquid legendum habeat in hoc exemplo.";
+    try expectLatinCcc(
+        "<p align=\"left\"><b>145</b><i> </i>" ++ text ++ "<sup>3</sup></p> <p align=\"left\"><b> 146</b>. " ++ text ++ "</p>",
+        "CCE \u{a7}145\t" ++ text ++ "\n" ++ "CCE \u{a7}146\t" ++ text ++ "\n",
+    );
+}
+
+test "latin ccc: a paragraph takes in the blockquote it announces" {
+    try expectLatinCcc(
+        "<p><b>27</b> Haec sententia ficta nuntiat id quod mox sequetur in exemplo:</p> <blockquote> <p>&laquo; Verba ficta sunt &raquo;.<sup>1</sup></p> </blockquote>" ++
+            " <p><b>I. De titulo ficto</b></p>",
+        "CCE \u{a7}27\tHaec sententia ficta nuntiat id quod mox sequetur in exemplo: \u{ab}Verba ficta sunt\u{bb}.\n",
+    );
+}
+
+test "latin ccc: a quotation is read until it closes" {
+    try expectLatinCcc(
+        "<p><b>7</b> Haec sententia ficta nuntiat id quod sequitur:</p> <blockquote> <p>&laquo; Prima linea ficta.</p> <p>Altera linea ficta &raquo;.</p> </blockquote>",
+        "CCE \u{a7}7\tHaec sententia ficta nuntiat id quod sequitur: \u{ab}Prima linea ficta. Altera linea ficta\u{bb}.\n",
+    );
+}
+
+test "latin ccc: a shortened paragraph does not stop inside guillemets" {
+    const first = "Haec prima sententia ficta satis longa est ut sola servari possit.";
+    try expectLatinCcc(
+        "<p><b>7</b> " ++ first ++ " Dixit: &laquo; Eamus. " ++ Repeated("Et sic porro. ", 60).text ++ "&raquo;</p>",
+        "CCE \u{a7}7\t" ++ first ++ "\n",
     );
 }
 

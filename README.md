@@ -55,13 +55,26 @@ see one at every login.
   an authority.
 
 ## Latin
-`--latin` shows the Bible from the Clementine Vulgate, which is built in. It
-works with `-t`, source names, `all` and the colour options. **Only the Bible
-is available in Latin so far;** asking for a catechism says so, and English is
-never substituted. Words of Christ are not red in Latin yet. Topic names stay
-in English. A verse you have seen in one language counts as seen in the other.
+`--latin` shows quotes in Latin. It works with `-t`, source names, `all` and the
+colour options. English is never substituted.
 
-Each Latin quote is paired with an English one and shares its topics. Where the
+| Source | In Latin |
+|---|---|
+| Bible (Clementine Vulgate) | Built in |
+| Catechism of the Catholic Church | On your machine, after `dkscripture fetch` and then `dkscripture fetch --latin` |
+| Catechism of the Council of Trent | Not available (see below) |
+
+Words of Christ are not red in Latin yet. Topic names stay in English. A quote
+you have seen in one language counts as seen in the other.
+
+**Latin Trent:** the only copy found is machine-read from an 1851 printing, with
+too many reading errors to show cleanly. `fetch --latin` saves it anyway.
+
+**Latin CCC:** paragraphs share their numbers with the English ones, and take
+their topics. Long paragraphs are shortened separately in each language, so the
+two excerpts may not cover the same sentences.
+
+Each Latin Bible quote is paired with an English one and shares its topics. Where the
 two Bibles number or divide verses differently, `data/vulgate_map.tsv` lists
 the pairs that were checked. 25 English quotes have no verse holding just the
 same text, so they have no Latin version. The pairing was checked by script and
@@ -69,7 +82,7 @@ by reading the doubtful cases, not verse by verse throughout.
 
 `dkscripture fetch --latin` (add `-f` to download again) is optional. It saves
 the sources under `raw/latin/` in the data directory and rebuilds the Latin
-Bible. `build` also rebuilds it when the Vulgate has been downloaded.
+database. `build` also rebuilds it when the Vulgate has been downloaded.
 
 - `vulgate.zip`: Clementine Vulgate from eBible.org (public domain)
 - `trent.txt`: scanned text of an 1851 printing of the Roman Catechism, from
@@ -80,7 +93,6 @@ Bible. `build` also rebuilds it when the Vulgate has been downloaded.
 
 ## Tests
     zig build test                 # unit and command-line tests
-    zig build test -Dknown-bugs    # also the tests that known bugs still fail
 
 Neither installs anything or touches your home directory.
 
@@ -93,11 +105,18 @@ After a change to parsing or topics, raise the version in `db.header`, then:
 The Latin database is made from the English one. After updating it:
 
     dkscripture fetch --latin      # uses data/quotes.tsv if you have no own database
-    cp ~/.local/share/dkscripture/quotes-la.tsv data/quotes-la.tsv
+    grep -v $'\tccc\t' ~/.local/share/dkscripture/quotes-la.tsv > data/quotes-la.tsv
 
 Move your own `quotes.tsv` aside first, so the Latin copy matches the built-in
 English. The second line of the first block leaves out the CCC. **Never commit CCC text.** `zig build test`
 fails if `data/quotes.tsv` contains any CCC rows; use made-up text in tests.
+
+## If something goes wrong
+Errors go to stderr. The exit status is 0 on success, 1 when something could not
+be done (no quote, a failed download or build, output that could not be
+written) and 2 for a wrong command or option. If your own database cannot be
+read, or has bad lines, a warning says so. If the history cannot be saved, you
+still get your quote, with a warning.
 
 ## Adding saints / Church Fathers later
 Create `fathers.tsv` in the data directory (`reference<TAB>text` per line),

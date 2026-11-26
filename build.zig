@@ -68,12 +68,27 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit and command-line tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
-    const test_options = b.addOptions();
-    test_options.addOption(bool, "known_bugs", b.option(bool, "known-bugs", "Also run the tests that known bugs still fail") orelse false);
-    root.addOptions("test_options", test_options);
-
     addCliTests(b, exe, test_step);
     if (b.graph.host.result.os.tag != .windows) addRedirectTest(b, exe, test_step);
+    if (b.graph.host.result.os.tag == .linux) addOutputFailureTest(b, exe, test_step);
+}
+
+/// Help needs no home directory, and a full disk is reported.
+fn addOutputFailureTest(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Step) void {
+    const script =
+        \\env -i "$1" help >/dev/null || exit 10
+        \\env -i "$1" where >/dev/null 2>&1; [ $? -eq 1 ] || exit 11
+        \\for args in help "dr" topics; do
+        \\  XDG_DATA_HOME=/dev/null/x "$1" $args >/dev/full 2>/dev/null; [ $? -eq 1 ] || exit 12
+        \\done
+        \\XDG_DATA_HOME=/dev/null/x "$1" dr 2>&1 >/dev/full | grep -q "could not write output" || exit 13
+        \\XDG_DATA_HOME=/dev/null/x "$1" dr --no-color 2>&1 >/dev/null | grep -q "history .* was not saved" || exit 14
+        \\echo ok
+    ;
+    const run = b.addSystemCommand(&.{ "sh", "-c", script, "sh" });
+    run.addArtifactArg(exe);
+    run.expectStdOutEqual("ok\n");
+    step.dependOn(&run.step);
 }
 
 /// Output sent to a file must follow what is already there, not overwrite it.
@@ -105,11 +120,11 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Ste
     cli(b, exe, step, &.{"help"}, 0).expectStdOutMatch("fetch --latin");
     cli(b, exe, step, &.{"where"}, 0).expectStdOutEqual("/dev/null/dkscripture-test/dkscripture\n");
     cli(b, exe, step, &.{"topics"}, 0).expectStdOutMatch("Mercy");
-    cli(b, exe, step, &.{"bogus"}, 2).expectStdOutMatch("unknown argument 'bogus'");
-    cli(b, exe, step, &.{"-t"}, 2).expectStdOutMatch("-t needs a topic");
-    cli(b, exe, step, &.{ "-t", "nonsense" }, 2).expectStdOutMatch("unknown topic 'nonsense'");
+    cli(b, exe, step, &.{"bogus"}, 2).expectStdErrMatch("unknown argument 'bogus'");
+    cli(b, exe, step, &.{"-t"}, 2).expectStdErrMatch("-t needs a topic");
+    cli(b, exe, step, &.{ "-t", "nonsense" }, 2).expectStdErrMatch("unknown topic 'nonsense'");
     // A mistyped option must stop before anything is downloaded.
-    cli(b, exe, step, &.{ "fetch", "--latn" }, 2).expectStdOutMatch("unknown fetch option '--latn'");
+    cli(b, exe, step, &.{ "fetch", "--latn" }, 2).expectStdErrMatch("unknown fetch option '--latn'");
 
     cli(b, exe, step, &.{"--no-color"}, 0).expectStdOutMatch("\u{2014} ");
     const one = cli(b, exe, step, &.{ "dr", "--no-color", "-t", "mercy" }, 0);
@@ -124,7 +139,7 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Ste
     const mixed = cli(b, exe, step, &.{ "dr", "ccc", "--no-color" }, 0);
     mixed.expectStdOutMatch("(Douay-Rheims)");
     mixed.expectStdOutMatch(hint);
-    cli(b, exe, step, &.{"ccc"}, 1).expectStdOutMatch(hint);
+    cli(b, exe, step, &.{"ccc"}, 1).expectStdErrMatch(hint);
     cli(b, exe, step, &.{"topics"}, 0).expectStdOutMatch(hint);
     const latin = cli(b, exe, step, &.{ "--latin", "--no-color" }, 0);
     latin.expectStdOutMatch("(Vulgata Clementina)");
@@ -134,7 +149,14 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Ste
     const latin_all = cli(b, exe, step, &.{ "all", "--latin", "--no-color" }, 0);
     latin_all.expectStdOutMatch("(Vulgata Clementina)");
     latin_all.expectStdOutMatch("Catechism of the Council of Trent is not available in Latin yet.");
-    latin_all.expectStdOutMatch("Catechism of the Catholic Church is not available in Latin yet.");
-    cli(b, exe, step, &.{ "--latin", "ccc" }, 1).expectStdOutMatch("not available in Latin yet");
+    latin_all.expectStdOutMatch("No Catechism of the Catholic Church quotes in Latin yet.");
+    cli(b, exe, step, &.{ "--latin", "ccc" }, 1).expectStdErrMatch("dkscripture fetch --latin");
+    // A failure leaves stdout empty, so a script cannot take it for a quote.
+    cli(b, exe, step, &.{"bogus"}, 2).expectStdOutEqual("");
+    for ([_][]const u8{ "help", "where", "topics", "build" }) |command| {
+        cli(b, exe, step, &.{ command, "junk" }, 2).expectStdErrMatch("takes no other arguments");
+    }
+    // Building without any downloaded source fails.
+    cli(b, exe, step, &.{"build"}, 1).expectStdErrMatch("The database was not changed.");
     cli(b, exe, step, &.{ "dr", "--color" }, 0).expectStdOutMatch("\x1b[");
 }

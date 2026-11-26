@@ -1,7 +1,24 @@
 # dkscripture spec: `--latin`
 
-Status: **the Latin Bible is implemented** (2026-11-26). Latin Trent and the
-Latin CCC can be downloaded but not shown.
+Status (2026-11-26): **the Latin Bible and the Latin CCC are implemented.**
+Latin Trent is **blocked on a clean source text.**
+
+Latin CCC (`src/latin.zig`, `parse.Ccc` with `latin = true`):
+- Built only on the user's machine; never committed or built in.
+- Needs the English CCC (`fetch`) for ids and topics; pairs by paragraph number.
+- Requires all 2865 paragraphs and whole pages, and that 90% of English CCC
+  quotes find Latin; otherwise nothing is written.
+- Checked: with equal paragraph numbers the two editions' footnote counts agree
+  in 67.5% of paragraphs, against about 36% when shifted by one; no region fits
+  better shifted. On the build of 2026-11-26, 1818 of 1844 quotes paired.
+- References read `CCE §n`.
+
+Latin Trent: in the 1851 scan, 13% of words in the question sections are not in
+a list made from the Vulgate and words repeated in the scan, a mix of errors and
+rare forms. At least 1.1% look like typical misreadings (c for e). Errors cannot
+be reliably told from valid Latin, so it is not shown. To unblock: a typed
+transcription, a much better scan, or a Latin spelling dictionary plus a way to
+check against a second independent scan.
 
 How the Bible works (`src/vulgate.zig`):
 - `data/quotes-la.tsv` is built in. Each row copies the id and topics of an

@@ -5,6 +5,8 @@ const std = @import("std");
 const Io = std.Io;
 const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
+const db = @import("db.zig");
+const parse = @import("parse.zig");
 const downloader = @import("download.zig");
 const Item = downloader.Item;
 const download = downloader.download;
@@ -88,6 +90,101 @@ pub fn cccPageNames(gpa: Allocator, index_html: []const u8) ![][]const u8 {
     return names.toOwnedSlice(gpa);
 }
 
+// ----------------------------------------------------- the Latin CCC rows
+
+/// What the Latin pages must yield before they are used. The Catechism has
+/// 2865 paragraphs.
+pub const CccRequirements = struct {
+    paragraphs: usize = 2865,
+    /// Of the English CCC quotes, the percentage that must find their Latin.
+    percent_paired: usize = 90,
+};
+
+/// Append a Latin row to `rows` for each English CCC row whose paragraph is in
+/// the Latin pages. The two editions share paragraph numbers, so the Latin row
+/// takes the English id and topics. Returns the number added.
+pub fn pairCcc(gpa: Allocator, rows: *std.ArrayList(u8), english: []const u8, latin_quotes: []const u8) !struct { paired: usize, english: usize } {
+    var texts = std.StringHashMap([]const u8).init(gpa);
+    defer texts.deinit();
+    var quotes = std.mem.splitScalar(u8, latin_quotes, '\n');
+    while (quotes.next()) |line| {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        const ref = line[0..tab]; // "CCE §27"
+        try texts.put(ref[std.mem.indexOfScalar(u8, ref, ' ').? + 1 ..], line[tab + 1 ..]);
+    }
+
+    var paired: usize = 0;
+    var total: usize = 0;
+    var lines = std.mem.splitScalar(u8, english, '\n');
+    while (lines.next()) |line| {
+        var f = std.mem.splitScalar(u8, line, '\t');
+        const id = f.next() orelse continue;
+        if (!std.mem.eql(u8, f.next() orelse continue, "ccc")) continue;
+        const tags = f.next() orelse continue;
+        const ref = f.next() orelse continue; // "CCC §27"
+        const space = std.mem.indexOfScalar(u8, ref, ' ') orelse continue;
+        total += 1;
+        const paragraph = ref[space + 1 ..];
+        const text = texts.get(paragraph) orelse continue;
+        const row = try std.fmt.allocPrint(gpa, "{s}\tccc\t{s}\tCCE {s}\t{s}\n", .{ id, tags, paragraph, text });
+        defer gpa.free(row);
+        try rows.appendSlice(gpa, row);
+        paired += 1;
+    }
+    return .{ .paired = paired, .english = total };
+}
+
+/// Read the downloaded Latin pages and append the CCC rows. Fails with
+/// `error.IncompleteBuild` if a page is missing or damaged, or too little is
+/// found; `out` says why. Without English CCC quotes there is nothing to pair
+/// with, which `out` also says.
+pub fn addCcc(gpa: Allocator, io: Io, data: []const u8, rows: *std.ArrayList(u8), english: []const u8, out: *Io.Writer, need: CccRequirements) !void {
+    if (std.mem.indexOf(u8, english, "\tccc\t") == null) {
+        try out.writeAll("Latin CCC: run `dkscripture fetch` first; it is matched to the English CCC.\n");
+        return;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir = try std.fmt.allocPrint(arena, "{s}/raw/latin/ccc", .{data});
+    const index = try readPage(arena, io, dir, ccc_index, isCccIndex, out);
+
+    var found: parse.Quotes = .empty;
+    var reader: parse.Ccc = .{ .latin = true };
+    for (try cccPageNames(arena, index)) |name| {
+        const page = try readPage(arena, io, dir, name, isCccPage, out);
+        try reader.page(arena, page, &found);
+    }
+    if (reader.found < need.paragraphs) {
+        try out.print("Latin CCC: found {d} paragraphs, expected at least {d}.\n", .{ reader.found, need.paragraphs });
+        return error.IncompleteBuild;
+    }
+    // `rows` belongs to the caller, so it must grow with the caller's allocator.
+    const count = try pairCcc(gpa, rows, english, found.items);
+    if (count.paired * 100 < count.english * need.percent_paired) {
+        try out.print("Latin CCC: only {d} of {d} quotes have Latin.\n", .{ count.paired, count.english });
+        return error.IncompleteBuild;
+    }
+    try out.print("Latin CCC: {d} of {d} quotes.\n", .{ count.paired, count.english });
+}
+
+fn readPage(arena: Allocator, io: Io, dir: []const u8, name: []const u8, check: *const fn ([]const u8) bool, out: *Io.Writer) ![]u8 {
+    const p = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
+    const body = Dir.cwd().readFileAlloc(io, p, arena, .limited(50_000_000)) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => {
+            try out.print("Latin CCC: page {s} is missing. Run `dkscripture fetch --latin`.\n", .{name});
+            return error.IncompleteBuild;
+        },
+    };
+    if (!check(body)) {
+        try out.print("Latin CCC: page {s} is damaged. Run `dkscripture fetch --latin`.\n", .{name});
+        return error.IncompleteBuild;
+    }
+    return body;
+}
+
 /// Save the Vulgate, the Latin Roman Catechism and the Latin CCC under
 /// `<data>/raw/latin/`.
 pub fn fetch(gpa: Allocator, io: Io, data: []const u8, force: bool, runner: anytype) !void {
@@ -164,4 +261,57 @@ test "latin: wrong or cut-off downloads are recognised" {
     try testing.expect(isCccPage("<html>Catechismus catechism_lt</html>"));
     try testing.expect(!isCccPage("<html>Catechismus catechism_lt"));
     try testing.expect(!isCccPage("<html>Service unavailable</html>"));
+}
+
+const english_ccc = "e1\tccc\tlove\tCCC \u{a7}7\tEnglish seven.\n" ++
+    "e2\tccc\thope\tCCC \u{a7}9\tEnglish nine.\n" ++
+    "e3\tdr\thope\tJohn 3:16 (Douay-Rheims)\tNot the Catechism.\n";
+
+test "latin ccc rows take the english id and topics" {
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(testing.allocator);
+    const count = try pairCcc(testing.allocator, &rows, english_ccc, "CCE \u{a7}7\tSeptem.\nCCE \u{a7}8\tOcto.\n");
+    try testing.expectEqual(@as(usize, 1), count.paired);
+    try testing.expectEqual(@as(usize, 2), count.english);
+    try testing.expectEqualStrings("e1\tccc\tlove\tCCE \u{a7}7\tSeptem.\n", rows.items);
+}
+
+test "a damaged or incomplete latin ccc is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDirPath(testing.io, "raw/latin/ccc");
+    const text = "Haec sententia ficta est ut lector aliquid legendum habeat in hoc exemplo.";
+    const index = "<html><a href=\"a_lt.htm\">a</a></html>";
+    const page = "<html>catechismus <p><b>7</b> " ++ text ++ "</p><p><b>9</b> " ++ text ++ "</p></html>";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/latin/ccc/index_lt.htm", .data = index });
+
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(testing.allocator);
+    var log: [2048]u8 = undefined;
+    var w = Io.Writer.fixed(&log);
+    const small: CccRequirements = .{ .paragraphs = 2, .percent_paired = 90 };
+    const add = struct {
+        fn call(d: []const u8, r: *std.ArrayList(u8), out: *Io.Writer, need: CccRequirements) !void {
+            return addCcc(testing.allocator, testing.io, d, r, english_ccc, out, need);
+        }
+    }.call;
+
+    // Missing page, then a cut-off one.
+    try testing.expectError(error.IncompleteBuild, add(data, &rows, &w, small));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/latin/ccc/a_lt.htm", .data = page[0 .. page.len - 7] });
+    try testing.expectError(error.IncompleteBuild, add(data, &rows, &w, small));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/latin/ccc/a_lt.htm", .data = page });
+    try testing.expectError(error.IncompleteBuild, add(data, &rows, &w, .{ .paragraphs = 3 }));
+    try testing.expectEqual(@as(usize, 0), rows.items.len);
+    try add(data, &rows, &w, small);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, rows.items, "\tCCE "));
+
+    // Without the English CCC there is nothing to match, which is not an error.
+    w.end = 0;
+    rows.clearRetainingCapacity();
+    try addCcc(testing.allocator, testing.io, data, &rows, "x\tdr\tlove\tR\tt\n", &w, small);
+    try testing.expectEqual(@as(usize, 0), rows.items.len);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "dkscripture fetch") != null);
 }

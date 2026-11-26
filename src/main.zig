@@ -103,10 +103,11 @@ const usage =
     \\  dkscripture fetch [-f]         download the source texts and rebuild the
     \\                                 database. The Bible and Trent are built in;
     \\                                 the Catechism of the Catholic Church needs this
-    \\  dkscripture --latin [...]      show the Bible in Latin (the catechisms are
-    \\                                 not available in Latin yet)
+    \\  dkscripture --latin [...]      show quotes in Latin: the Bible is built in;
+    \\                                 the CCC needs `fetch` and `fetch --latin`
+    \\                                 (Trent is not available in Latin)
     \\  dkscripture fetch --latin [-f] download the Latin source texts and rebuild
-    \\                                 the Latin Bible (optional: it is built in)
+    \\                                 the Latin database
     \\  dkscripture build              rebuild the quote database from saved sources
     \\  dkscripture where              show where the data is stored
     \\
@@ -119,50 +120,79 @@ const usage =
 ;
 
 pub fn main(init: std.process.Init) !void {
-    const gpa = init.gpa;
-    const io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-
     var out_buf: [4096]u8 = undefined;
     // Streaming, so output goes where the file position is. The default writes
     // at positions counted from 0, over whatever is already in a redirected file.
-    var stdout = Io.File.stdout().writerStreaming(io, &out_buf);
-    const out = &stdout.interface;
-    defer out.flush() catch {};
+    var stdout = Io.File.stdout().writerStreaming(init.io, &out_buf);
 
-    const data = try dataDir(init, init.arena.allocator());
+    run(init, &stdout.interface) catch |e| switch (e) {
+        error.WriteFailed => outputFailed(stdout.err),
+        else => return e,
+    };
+    stdout.interface.flush() catch outputFailed(stdout.err);
+}
+
+/// A reader that stopped early (`| head`) is not worth a message; anything
+/// else, such as a full disk, is.
+fn outputFailed(cause: ?anyerror) noreturn {
+    const e = cause orelse error.WriteFailed;
+    if (e != error.BrokenPipe) std.debug.print("dkscripture: could not write output ({s})\n", .{@errorName(e)});
+    std.process.exit(1);
+}
+
+fn run(init: std.process.Init, out: *Io.Writer) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     const cmd: []const u8 = if (args.len > 1) args[1] else "";
 
+    // Help needs nothing, not even a home directory.
     if (eql(cmd, "help") or eql(cmd, "-h") or eql(cmd, "--help")) {
-        try out.writeAll(usage);
-    } else if (eql(cmd, "where")) {
+        try noMoreArgs(args);
+        return out.writeAll(usage);
+    }
+
+    const data = dataDir(init, init.arena.allocator()) catch |e| switch (e) {
+        error.NoHomeDirectory => failWith(1, "dkscripture: set HOME or XDG_DATA_HOME\n", .{}),
+        else => return e,
+    };
+
+    if (eql(cmd, "where")) {
+        try noMoreArgs(args);
         try out.print("{s}\n", .{data});
     } else if (eql(cmd, "fetch")) {
         var bad: []const u8 = "";
         const opts = parseFetchArgs(args[2..], &bad) catch
-            fail(out, "unknown fetch option '{s}'\n\n{s}", .{ bad, usage });
-        try out.flush();
+            fail("unknown fetch option '{s}'\n\n{s}", .{ bad, usage });
         if (opts.latin) {
             latin.fetch(gpa, io, data, opts.force, CurlRunner{ .gpa = gpa, .io = io }) catch |e| {
                 // The Bible comes first, so it may be there even if a
                 // catechism could not be downloaded.
                 if (fileExists(gpa, io, data, "raw/latin/vulgate.zip")) try buildLatin(gpa, io, data, out);
-                return downloadFailed(out, e);
+                try out.flush();
+                return downloadFailed(e);
             };
             try out.print("Saved to {s}/raw/latin\n", .{data});
             try buildLatin(gpa, io, data, out);
         } else {
             fetch(gpa, io, data, opts.force, CurlRunner{ .gpa = gpa, .io = io }) catch |e|
-                return downloadFailed(out, e);
+                return downloadFailed(e);
             try buildCommand(gpa, io, data, out);
         }
     } else if (eql(cmd, "build")) {
+        try noMoreArgs(args);
         try buildCommand(gpa, io, data, out);
     } else if (eql(cmd, "topics")) {
+        try noMoreArgs(args);
         try listTopics(gpa, io, data, out);
     } else {
         try quoteCommand(init, args[1..], data, out);
     }
+}
+
+/// For commands that take nothing after their name.
+fn noMoreArgs(args: []const [:0]const u8) !void {
+    if (args.len > 2) fail("'{s}' takes no other arguments, but got '{s}'\n", .{ args[1], args[2] });
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -187,10 +217,10 @@ fn parseFetchArgs(args: []const [:0]const u8, bad: *[]const u8) error{UnknownOpt
     return o;
 }
 
-fn downloadFailed(out: *Io.Writer, e: anyerror) anyerror {
+fn downloadFailed(e: anyerror) anyerror {
     switch (e) {
-        error.DownloadFailed, error.InvalidDownload => fail(
-            out,
+        error.DownloadFailed, error.InvalidDownload => failWith(
+            1,
             "The download is not complete. Nothing damaged was saved and your database was not changed.\n" ++
                 "Run the same command again to get the rest.\n",
             .{},
@@ -199,14 +229,19 @@ fn downloadFailed(out: *Io.Writer, e: anyerror) anyerror {
     }
 }
 
-fn fail(out: *Io.Writer, comptime fmt: []const u8, args: anytype) noreturn {
-    out.print(fmt, args) catch {};
-    out.flush() catch {};
-    std.process.exit(2);
+/// A mistake in how the program was called: status 2.
+fn fail(comptime fmt: []const u8, args: anytype) noreturn {
+    failWith(2, fmt, args);
 }
 
-fn firstRunHint(out: *Io.Writer) !void {
-    try out.writeAll("No quotes found. Run `dkscripture fetch` to download the sources and build them.\n");
+/// Print to stderr, so scripts never take an error for a quote, and stop.
+fn failWith(status: u8, comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print(fmt, args);
+    std.process.exit(status);
+}
+
+fn noQuotes() noreturn {
+    failWith(1, "No quotes found. Run `dkscripture fetch` to download the sources and build them.\n", .{});
 }
 
 fn dataDir(init: std.process.Init, arena: Allocator) ![]const u8 {
@@ -280,7 +315,13 @@ fn loadDb(gpa: Allocator, io: Io, data: []const u8, language: Language) !Db {
     // A database the user built with `fetch`/`build` wins; otherwise the one
     // compiled into the program is used.
     var from_user = true;
-    var body = readAll(gpa, io, p) catch blk: {
+    var body = readAll(gpa, io, p) catch |e| blk: {
+        switch (e) {
+            error.FileNotFound, error.NotDir => {},
+            error.OutOfMemory => return e,
+            // Never replace the user's database without saying so.
+            else => std.log.warn("cannot read {s} ({s}); using the built-in database", .{ p, @errorName(e) }),
+        }
         from_user = false;
         break :blk try gpa.dupe(u8, language.builtIn());
     };
@@ -299,31 +340,47 @@ fn loadDb(gpa: Allocator, io: Io, data: []const u8, language: Language) !Db {
 
     var list: std.ArrayList(Entry) = .empty;
     errdefer list.deinit(gpa);
+    var skipped: usize = 0;
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |line| {
-        if (line.len == 0) continue;
+        if (line.len == 0 or line[0] == '#') continue;
         var f = std.mem.splitScalar(u8, line, '\t');
-        const id = f.next() orelse continue;
-        const src = sourceIndex(f.next() orelse continue) orelse continue;
-        const tags = f.next() orelse continue;
-        const ref = f.next() orelse continue;
+        const id = f.next().?;
+        const src = sourceIndex(f.next() orelse "") orelse {
+            skipped += 1;
+            continue;
+        };
+        const tags = f.next();
+        const ref = f.next();
         const text = f.rest();
+        if (ref == null or text.len == 0) {
+            skipped += 1;
+            continue;
+        }
         var mask: u64 = 0;
-        var tt = std.mem.splitScalar(u8, tags, ',');
+        var tt = std.mem.splitScalar(u8, tags.?, ',');
         while (tt.next()) |slug| {
             if (db.topicIndex(slug)) |i| mask |= @as(u64, 1) << @intCast(i);
         }
-        try list.append(gpa, .{ .id = id, .source = src, .tmask = mask, .topics = tags, .ref = ref, .text = text });
+        try list.append(gpa, .{ .id = id, .source = src, .tmask = mask, .topics = tags.?, .ref = ref.?, .text = text });
+    }
+    if (skipped > 0) {
+        std.log.warn("skipped {d} unreadable line(s) in {s}; `dkscripture build` makes a new one", .{ skipped, p });
     }
     return .{ .body = body, .entries = try list.toOwnedSlice(gpa) };
 }
 
 // -------------------------------------------------------- recent history
 
+/// The history, empty if there is none yet. Any other failure is an error, so
+/// that an unreadable history is never taken for an empty one and overwritten.
 fn loadRecent(gpa: Allocator, io: Io, data: []const u8) ![]u8 {
     const p = try path(gpa, data, &.{"recent.txt"});
     defer gpa.free(p);
-    return readAll(gpa, io, p) catch gpa.dupe(u8, "");
+    return readAll(gpa, io, p) catch |e| switch (e) {
+        error.FileNotFound, error.NotDir => gpa.dupe(u8, ""),
+        else => e,
+    };
 }
 
 fn isRecent(recent: []const u8, id: []const u8) bool {
@@ -335,28 +392,40 @@ fn isRecent(recent: []const u8, id: []const u8) bool {
 }
 
 /// Append `ids` to the history, keeping only the newest `recent_limit`.
-fn saveRecent(gpa: Allocator, io: Io, data: []const u8, old: []const u8, ids: []const []const u8) !void {
-    var all: std.ArrayList(u8) = .empty;
-    defer all.deinit(gpa);
-    try all.appendSlice(gpa, old);
-    for (ids) |id| {
-        try all.appendSlice(gpa, id);
-        try all.append(gpa, '\n');
-    }
-    var lines: usize = 0;
-    for (all.items) |c| {
-        if (c == '\n') lines += 1;
-    }
-    var skip = if (lines > recent_limit) lines - recent_limit else 0;
-    var start: usize = 0;
-    while (skip > 0) : (skip -= 1) {
-        start = std.mem.indexOfScalarPos(u8, all.items, start, '\n').? + 1;
-    }
-    const p = try path(gpa, data, &.{"recent.txt"});
-    defer gpa.free(p);
+///
+/// Several terminals may start at once, so the history is read again while
+/// holding a lock. The new file is written beside the old one and renamed, so
+/// it is never seen half written.
+fn saveRecent(gpa: Allocator, io: Io, data: []const u8, ids: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
     // On a fresh install nothing has created the data directory yet.
     try Dir.cwd().createDirPath(io, data);
-    try writeAll(io, p, all.items[start..]);
+    const lock_path = try path(arena, data, &.{"recent.lock"});
+    var lock = try Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
+    defer lock.close(io);
+
+    var all: std.ArrayList(u8) = .empty;
+    try all.appendSlice(arena, try loadRecent(arena, io, data));
+    // Without this a cut-off last line would join the next id.
+    if (all.items.len > 0 and all.items[all.items.len - 1] != '\n') try all.append(arena, '\n');
+    for (ids) |id| {
+        try all.appendSlice(arena, id);
+        try all.append(arena, '\n');
+    }
+    var lines: usize = std.mem.count(u8, all.items, "\n");
+    var start: usize = 0;
+    while (lines > recent_limit) : (lines -= 1) {
+        start = std.mem.indexOfScalarPos(u8, all.items, start, '\n').? + 1;
+    }
+
+    const final = try path(arena, data, &.{"recent.txt"});
+    const part = try path(arena, data, &.{"recent.txt.part"});
+    errdefer Dir.cwd().deleteFile(io, part) catch {};
+    try writeAll(io, part, all.items[start..]);
+    try Dir.rename(Dir.cwd(), part, Dir.cwd(), final, io);
 }
 
 // ------------------------------------------------------------- quote command
@@ -376,8 +445,8 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
         const a: []const u8 = args[i];
         if (eql(a, "-t") or eql(a, "--topic")) {
             i += 1;
-            if (i >= args.len) fail(out, "{s} needs a topic; see `dkscripture topics`\n", .{a});
-            topic = db.topicIndex(args[i]) orelse fail(out, "unknown topic '{s}'; see `dkscripture topics`\n", .{args[i]});
+            if (i >= args.len) fail("{s} needs a topic; see `dkscripture topics`\n", .{a});
+            topic = db.topicIndex(args[i]) orelse fail("unknown topic '{s}'; see `dkscripture topics`\n", .{args[i]});
         } else if (eql(a, "--no-color")) {
             color = false;
         } else if (eql(a, "--color")) {
@@ -389,18 +458,23 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
         } else if (sourceIndex(a)) |s| {
             selected[s] = true;
         } else {
-            fail(out, "unknown argument '{s}'\n\n{s}", .{ a, usage });
+            fail("unknown argument '{s}'\n\n{s}", .{ a, usage });
         }
     }
 
-    var database = loadDb(gpa, io, data, language) catch return firstRunHint(out);
+    var database = try loadDb(gpa, io, data, language);
     defer database.deinit(gpa);
     const entries = database.entries;
 
     var has: [sources.len]bool = @splat(false);
     for (entries) |e| has[e.source] = true;
 
-    const recent = try loadRecent(gpa, io, data);
+    // A quote is still worth showing if the history cannot be read.
+    var history_error: ?anyerror = null;
+    const recent = loadRecent(gpa, io, data) catch |e| blk: {
+        history_error = e;
+        break :blk try gpa.dupe(u8, "");
+    };
     defer gpa.free(recent);
 
     // Which sources to show.
@@ -416,19 +490,20 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
             }
         }
     } else {
-        if (entries.len == 0) return firstRunHint(out);
+        if (entries.len == 0) noQuotes();
         sel[0] = pickSource(io, entries, recent, topic) orelse
-            return out.writeAll("\n  (no quotes on that topic)\n");
+            failWith(1, "No quotes on that topic.\n", .{});
         n_sel = 1;
     }
     // Sources that were asked for but have no quotes yet.
     var missing: [sources.len]bool = @splat(false);
     for (&missing, selected, has) |*m, named, present| m.* = (all or named) and !present;
     if (n_sel == 0) {
-        if (!all and !any_named) return firstRunHint(out);
-        try missingNotes(out, missing, language);
-        try out.flush();
-        std.process.exit(1);
+        if (!all and !any_named) noQuotes();
+        var notes_buf: [1024]u8 = undefined;
+        var notes = Io.Writer.fixed(&notes_buf);
+        try missingNotes(&notes, missing, language);
+        failWith(1, "{s}", .{notes.buffered()});
     }
 
     // With several sources and no topic given, find a topic they all have.
@@ -480,7 +555,18 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
         n_shown += 1;
     }
     try missingNotes(out, missing, language);
-    if (n_shown > 0) saveRecent(gpa, io, data, recent, shown[0..n_shown]) catch {};
+    // Only what was really written counts as seen.
+    try out.flush();
+    if (n_shown == 0) std.process.exit(1);
+    if (history_error) |e| {
+        historyWarning(data, e);
+    } else {
+        saveRecent(gpa, io, data, shown[0..n_shown]) catch |e| historyWarning(data, e);
+    }
+}
+
+fn historyWarning(data: []const u8, e: anyerror) void {
+    std.log.warn("quote history in {s} was not saved ({s}), so quotes may repeat", .{ data, @errorName(e) });
 }
 
 /// Say how to get each source that is missing. The Catechism of the Catholic
@@ -490,7 +576,11 @@ fn missingNotes(out: *Io.Writer, missing: [sources.len]bool, language: Language)
         if (!is_missing) continue;
         // Never substitute English without saying so.
         if (language == .latin) {
-            try out.print("  {s} is not available in Latin yet.\n", .{s.name});
+            if (s.kind == .ccc) {
+                try out.print("  No {s} quotes in Latin yet. To get them, run: dkscripture fetch, then dkscripture fetch --latin\n", .{s.name});
+            } else {
+                try out.print("  {s} is not available in Latin yet.\n", .{s.name});
+            }
             continue;
         }
         const command = if (s.kind == .custom) "build" else "fetch";
@@ -596,7 +686,7 @@ fn wrap(out: *Io.Writer, text: []const u8, width: usize, indent: []const u8, col
 }
 
 fn listTopics(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
-    var database = loadDb(gpa, io, data, .english) catch return firstRunHint(out);
+    var database = try loadDb(gpa, io, data, .english);
     defer database.deinit(gpa);
     try out.print("{s:<14} {s:<32}", .{ "topic", "title" });
     for (sources) |s| try out.print(" {s:>6}", .{s.id});
@@ -725,13 +815,12 @@ fn fetch(gpa: Allocator, io: Io, data: []const u8, force: bool, runner: anytype)
 fn buildCommand(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
     build(gpa, io, data, out, required) catch |e| switch (e) {
         error.IncompleteBuild => {
-            try out.writeAll(
+            try out.flush();
+            failWith(1,
                 \\The database was not changed. For a damaged or missing download, run
                 \\`dkscripture fetch`; add -f to download everything again.
                 \\
-            );
-            try out.flush();
-            std.process.exit(1);
+            , .{});
         },
         else => return e,
     };
@@ -745,16 +834,15 @@ fn fileExists(gpa: Allocator, io: Io, data: []const u8, name: []const u8) bool {
     return true;
 }
 
-/// Make the Latin Bible database to match the English one in use.
+/// Make the Latin database to match the English one in use.
 fn buildLatin(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
     var english = try loadDb(gpa, io, data, .english);
     defer english.deinit(gpa);
     try Dir.cwd().createDirPath(io, data);
     vulgate.build(gpa, io, data, english.body, out, .{}) catch |e| switch (e) {
         error.IncompleteBuild => {
-            try out.writeAll("The Latin database was not changed.\n");
             try out.flush();
-            std.process.exit(1);
+            failWith(1, "The Latin database was not changed.\n", .{});
         },
         else => return e,
     };
@@ -951,12 +1039,14 @@ test "history is appended to and limited" {
     var buf: [128]u8 = undefined;
     const data = try tmpData(&tmp, &buf);
 
-    try saveRecent(testing.allocator, testing.io, data, "a\n", &.{ "b", "c" });
+    try saveRecent(testing.allocator, testing.io, data, &.{"a"});
+    try saveRecent(testing.allocator, testing.io, data, &.{ "b", "c" });
     const first = try loadRecent(testing.allocator, testing.io, data);
     defer testing.allocator.free(first);
     try testing.expectEqualStrings("a\nb\nc\n", first);
 
-    try saveRecent(testing.allocator, testing.io, data, "old\n" ++ Repeated("x\n", recent_limit - 1).text, &.{"new"});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "recent.txt", .data = "old\n" ++ Repeated("x\n", recent_limit - 1).text });
+    try saveRecent(testing.allocator, testing.io, data, &.{"new"});
     const second = try loadRecent(testing.allocator, testing.io, data);
     defer testing.allocator.free(second);
     try testing.expectEqualStrings(Repeated("x\n", recent_limit - 1).text ++ "new\n", second);
@@ -1149,6 +1239,8 @@ test "the built-in database is well formed" {
 test "the built-in database holds nothing from the Catechism of the Catholic Church" {
     try testing.expect(std.mem.indexOf(u8, embedded_quotes, "\tccc\t") == null);
     try testing.expect(std.mem.indexOf(u8, embedded_quotes, "CCC \u{a7}") == null);
+    try testing.expect(std.mem.indexOf(u8, embedded_latin, "\tccc\t") == null);
+    try testing.expect(std.mem.indexOf(u8, embedded_latin, "CCE \u{a7}") == null);
 }
 
 test "missing sources say how to get them" {
@@ -1464,22 +1556,84 @@ test "history is saved on a fresh install" {
     var buf: [128]u8 = undefined;
     var sub: [160]u8 = undefined;
     const data = try std.fmt.bufPrint(&sub, "{s}/not/created/yet", .{try tmpData(&tmp, &buf)});
-    try saveRecent(testing.allocator, testing.io, data, "", &.{"a"});
+    try saveRecent(testing.allocator, testing.io, data, &.{"a"});
     const got = try loadRecent(testing.allocator, testing.io, data);
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("a\n", got);
 }
 
-test "known bug CLI-13: a missing final newline does not join two ids" {
-    if (!@import("test_options").known_bugs) return error.SkipZigTest;
+test "a missing final newline does not join two ids" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [128]u8 = undefined;
     const data = try tmpData(&tmp, &buf);
-    try saveRecent(testing.allocator, testing.io, data, "a", &.{"b"});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "recent.txt", .data = "a" });
+    try saveRecent(testing.allocator, testing.io, data, &.{"b"});
     const got = try loadRecent(testing.allocator, testing.io, data);
     defer testing.allocator.free(got);
-    try testing.expect(isRecent(got, "a"));
+    try testing.expectEqualStrings("a\nb\n", got);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "recent.txt.part", .{}));
+}
+
+fn saveMany(data: []const u8, writer: usize, failed: *std.atomic.Value(bool)) void {
+    for (0..25) |i| {
+        var id: [16]u8 = undefined;
+        const text = std.fmt.bufPrint(&id, "w{d}-{d}", .{ writer, i }) catch unreachable;
+        saveRecent(std.heap.page_allocator, testing.io, data, &.{text}) catch failed.store(true, .seq_cst);
+    }
+}
+
+test "terminals saving at the same time lose nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+    var failed: std.atomic.Value(bool) = .init(false);
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, n| t.* = try std.Thread.spawn(.{}, saveMany, .{ data, n, &failed });
+    for (threads) |t| t.join();
+    try testing.expect(!failed.load(.seq_cst));
+    const got = try loadRecent(testing.allocator, testing.io, data);
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(usize, 8 * 25), std.mem.count(u8, got, "\n"));
+}
+
+test "an unreadable history is not overwritten" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+    // A directory cannot be read as a file, whoever runs the tests.
+    try tmp.dir.createDirPath(testing.io, "recent.txt/keep");
+    try testing.expect(std.meta.isError(loadRecent(testing.allocator, testing.io, data)));
+    try testing.expect(std.meta.isError(saveRecent(testing.allocator, testing.io, data, &.{"a"})));
+    try tmp.dir.access(testing.io, "recent.txt/keep", .{});
+}
+
+test "an unreadable database and bad lines fall back safely" {
+    // The warnings are expected; keep the test output quiet.
+    const level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = level;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try tmpData(&tmp, &buf);
+    try tmp.dir.createDirPath(testing.io, "quotes.tsv");
+    var builtin_db = try loadDb(testing.allocator, testing.io, data, .english);
+    defer builtin_db.deinit(testing.allocator);
+    try testing.expect(builtin_db.entries.len > 1000);
+
+    try tmp.dir.deleteDir(testing.io, "quotes.tsv");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "quotes.tsv",
+        .data = db.header ++ "\n# a note\ngarbage\nid\tdr\tmercy\n" ++ "id\tdr\tmercy\tRef\t\n" ++ "ok\tdr\tmercy\tRef\tText\n",
+    });
+    var user_db = try loadDb(testing.allocator, testing.io, data, .english);
+    defer user_db.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), user_db.entries.len);
+    try testing.expectEqualStrings("ok", user_db.entries[0].id);
 }
 
 test {

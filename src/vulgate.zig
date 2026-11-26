@@ -1,6 +1,7 @@
-//! The Latin Bible database, `quotes-la.tsv`.
+//! The Latin database, `quotes-la.tsv`: the Bible, made here, and the Catechism
+//! of the Catholic Church if its Latin pages were downloaded (see latin.zig).
 //!
-//! It is made from the English database: every English Bible row whose verse has
+//! The Bible is made from the English database: every English Bible row whose verse has
 //! a Latin counterpart becomes a Latin row with the same id and topics. So the
 //! topics need no Latin keywords, and a verse seen in one language counts as
 //! seen in the other.
@@ -16,6 +17,7 @@ const Io = std.Io;
 const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
 const db = @import("db.zig");
+const latin_texts = @import("latin.zig");
 
 const verse_map = @embedFile("vulgate_map.tsv");
 
@@ -308,9 +310,10 @@ pub const Requirements = struct {
     /// The Clementine Vulgate here has 35,809 verses.
     verses: usize = 35_809,
     quotes: usize = 9_700,
+    ccc: latin_texts.CccRequirements = .{},
 };
 
-/// Read `<data>/raw/latin/vulgate.zip` and write `<data>/quotes-la.tsv`. On
+/// Read the Latin downloads and write `<data>/quotes-la.tsv`. On
 /// `error.IncompleteBuild` nothing is changed and `out` says why.
 pub fn build(gpa: Allocator, io: Io, data: []const u8, english: []const u8, out: *Io.Writer, need: Requirements) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -334,16 +337,23 @@ pub fn build(gpa: Allocator, io: Io, data: []const u8, english: []const u8, out:
         return error.IncompleteBuild;
     }
 
-    const rows, const count = try latinDatabase(arena, english, &vulgate);
+    const bible, const count = try latinDatabase(arena, english, &vulgate);
     if (count < need.quotes) {
         try out.print("Latin Bible: only {d} quotes, expected at least {d}.\n", .{ count, need.quotes });
         return error.IncompleteBuild;
     }
 
+    var rows: std.ArrayList(u8) = .empty;
+    try rows.appendSlice(arena, bible);
+    const ccc_index = try std.fmt.allocPrint(arena, "{s}/raw/latin/ccc/index_lt.htm", .{data});
+    if (Dir.cwd().access(io, ccc_index, .{})) {
+        try latin_texts.addCcc(arena, io, data, &rows, english, out, need.ccc);
+    } else |_| {}
+
     const final = try std.fmt.allocPrint(arena, "{s}/quotes-la.tsv", .{data});
     const part = try std.fmt.allocPrint(arena, "{s}.part", .{final});
     errdefer Dir.cwd().deleteFile(io, part) catch {};
-    try Dir.cwd().writeFile(io, .{ .sub_path = part, .data = rows });
+    try Dir.cwd().writeFile(io, .{ .sub_path = part, .data = rows.items });
     try Dir.rename(Dir.cwd(), part, Dir.cwd(), final, io);
     try out.print("Latin Bible: {d} quotes. Wrote {s}\n", .{ count, final });
 }
@@ -502,6 +512,16 @@ test "an incomplete Latin build keeps the old database" {
     const kept = try tmp.dir.readFileAlloc(testing.io, "quotes-la.tsv", testing.allocator, .limited(1024));
     defer testing.allocator.free(kept);
     try testing.expectEqualStrings("old", kept);
+
+    // A downloaded but damaged Latin CCC also stops the build.
+    try tmp.dir.createDirPath(testing.io, "raw/latin/ccc");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/latin/ccc/index_lt.htm", .data = "<html>error</html>" });
+    const with_ccc = sample_english ++ "c\tccc\tlove\tCCC \u{a7}7\tSeven.\n";
+    try testing.expectError(error.IncompleteBuild, build(testing.allocator, testing.io, data, with_ccc, &w, small));
+    const still = try tmp.dir.readFileAlloc(testing.io, "quotes-la.tsv", testing.allocator, .limited(1024));
+    defer testing.allocator.free(still);
+    try testing.expectEqualStrings("old", still);
+    try tmp.dir.deleteTree(testing.io, "raw/latin/ccc");
 
     w.end = 0;
     try build(testing.allocator, testing.io, data, sample_english, &w, small);

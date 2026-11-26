@@ -39,6 +39,9 @@ pub fn build(b: *std.Build) void {
     root.addAnonymousImport("quotes.tsv", .{ .root_source_file = b.path("data/quotes.tsv") });
     // Which words are printed in red (see parse.zig).
     root.addAnonymousImport("words_of_christ.tsv", .{ .root_source_file = b.path("data/words_of_christ.tsv") });
+    // The Latin Bible, and how its verses pair with the English (vulgate.zig).
+    root.addAnonymousImport("quotes-la.tsv", .{ .root_source_file = b.path("data/quotes-la.tsv") });
+    root.addAnonymousImport("vulgate_map.tsv", .{ .root_source_file = b.path("data/vulgate_map.tsv") });
     const exe = b.addExecutable(.{
         .name = "dkscripture",
         .root_module = root,
@@ -70,6 +73,19 @@ pub fn build(b: *std.Build) void {
     root.addOptions("test_options", test_options);
 
     addCliTests(b, exe, test_step);
+    if (b.graph.host.result.os.tag != .windows) addRedirectTest(b, exe, test_step);
+}
+
+/// Output sent to a file must follow what is already there, not overwrite it.
+fn addRedirectTest(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Step) void {
+    const run = b.addSystemCommand(&.{ "sh", "-c", "{ echo first; \"$1\" where; \"$1\" where; } > \"$2\" && cat \"$2\"", "sh" });
+    run.addArtifactArg(exe);
+    _ = run.addOutputFileArg("redirected.txt");
+    run.setEnvironmentVariable("HOME", "/dev/null/dkscripture-test");
+    run.setEnvironmentVariable("XDG_DATA_HOME", "/dev/null/dkscripture-test");
+    const line = "/dev/null/dkscripture-test/dkscripture\n";
+    run.expectStdOutEqual("first\n" ++ line ++ line);
+    step.dependOn(&run.step);
 }
 
 /// Run the built program. It never sees the real HOME or data directory, and
@@ -110,5 +126,15 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Ste
     mixed.expectStdOutMatch(hint);
     cli(b, exe, step, &.{"ccc"}, 1).expectStdOutMatch(hint);
     cli(b, exe, step, &.{"topics"}, 0).expectStdOutMatch(hint);
+    const latin = cli(b, exe, step, &.{ "--latin", "--no-color" }, 0);
+    latin.expectStdOutMatch("(Vulgata Clementina)");
+    const latin_topic = cli(b, exe, step, &.{ "dr", "--latin", "-t", "mercy", "--no-color" }, 0);
+    latin_topic.expectStdOutMatch("\u{271D} Mercy");
+    latin_topic.expectStdOutMatch("(Vulgata Clementina)");
+    const latin_all = cli(b, exe, step, &.{ "all", "--latin", "--no-color" }, 0);
+    latin_all.expectStdOutMatch("(Vulgata Clementina)");
+    latin_all.expectStdOutMatch("Catechism of the Council of Trent is not available in Latin yet.");
+    latin_all.expectStdOutMatch("Catechism of the Catholic Church is not available in Latin yet.");
+    cli(b, exe, step, &.{ "--latin", "ccc" }, 1).expectStdOutMatch("not available in Latin yet");
     cli(b, exe, step, &.{ "dr", "--color" }, 0).expectStdOutMatch("\x1b[");
 }

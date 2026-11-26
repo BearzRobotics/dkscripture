@@ -1,7 +1,18 @@
 # dkscripture spec: `--latin`
 
-Status: **partly implemented.** `fetch --latin` downloads the sources.
-`--latin` (showing quotes in Latin) is **not implemented**.
+Status: **the Latin Bible is implemented** (2026-11-26). Latin Trent and the
+Latin CCC can be downloaded but not shown.
+
+How the Bible works (`src/vulgate.zig`):
+- `data/quotes-la.tsv` is built in. Each row copies the id and topics of an
+  English row, so history is shared and no Latin topic keywords are needed.
+- References use Latin book names: `Ioannes 3:16 (Vulgata Clementina)`.
+- `data/vulgate_map.tsv` lists 20 chapters where only checked verses pair, and
+  single verses with no exact twin. 25 English quotes are left out.
+- Poetry brackets and the speaker names in the Song of Songs are removed.
+- No red letters yet.
+- The build requires all 73 books and 35,809 verses, checks the ZIP checksum,
+  and writes nothing if anything is missing.
 
 ## Downloading (implemented 2026-11-26, `src/latin.zig`)
 
@@ -9,7 +20,8 @@ Status: **partly implemented.** `fetch --latin` downloads the sources.
 
 - Saves `raw/latin/vulgate.zip`, `raw/latin/trent.txt` and
   `raw/latin/ccc/*.htm` (index and linked pages) in the data directory.
-- Downloads only Latin; it does not touch the English sources or database.
+- Downloads only Latin, then rebuilds `quotes-la.tsv`. It does not touch the
+  English sources or database.
 - Uses the same downloader as the English sources (`src/download.zig`): HTTPS
   only; time, stall and size limits; `.part` files that are checked before being
   renamed; damaged cached files replaced; only missing files retried. Good files

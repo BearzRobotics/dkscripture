@@ -11,7 +11,7 @@ Quotes from the Douay-Rheims Bible, the Catechism of the Council of Trent
     dkscripture all                # one from every source, same topic
     dkscripture -t mercy dr ccc    # pick the topic yourself
     dkscripture topics             # topics and counts per source
-    dkscripture fetch --latin      # download the Latin source texts only
+    dkscripture --latin            # the Bible in Latin (works with -t and the rest)
 
 ## The Catechism of the Catholic Church
 The Bible and the Catechism of the Council of Trent are built in. The
@@ -54,10 +54,22 @@ see one at every login.
   is not complete: some of His sayings are still plain. It is a reading aid, not
   an authority.
 
-## Latin sources
-`dkscripture fetch --latin` (add `-f` to download again) saves these under
-`raw/latin/` in the data directory. **Quotes cannot be shown in Latin yet**;
-see `docs/spec.md`.
+## Latin
+`--latin` shows the Bible from the Clementine Vulgate, which is built in. It
+works with `-t`, source names, `all` and the colour options. **Only the Bible
+is available in Latin so far;** asking for a catechism says so, and English is
+never substituted. Words of Christ are not red in Latin yet. Topic names stay
+in English. A verse you have seen in one language counts as seen in the other.
+
+Each Latin quote is paired with an English one and shares its topics. Where the
+two Bibles number or divide verses differently, `data/vulgate_map.tsv` lists
+the pairs that were checked. 25 English quotes have no verse holding just the
+same text, so they have no Latin version. The pairing was checked by script and
+by reading the doubtful cases, not verse by verse throughout.
+
+`dkscripture fetch --latin` (add `-f` to download again) is optional. It saves
+the sources under `raw/latin/` in the data directory and rebuilds the Latin
+Bible. `build` also rebuilds it when the Vulgate has been downloaded.
 
 - `vulgate.zip`: Clementine Vulgate from eBible.org (public domain)
 - `trent.txt`: scanned text of an 1851 printing of the Roman Catechism, from
@@ -78,7 +90,13 @@ After a change to parsing or topics, raise the version in `db.header`, then:
     dkscripture build              # after a fetch
     grep -v $'\tccc\t' ~/.local/share/dkscripture/quotes.tsv > data/quotes.tsv
 
-The second line leaves out the CCC. **Never commit CCC text.** `zig build test`
+The Latin database is made from the English one. After updating it:
+
+    dkscripture fetch --latin      # uses data/quotes.tsv if you have no own database
+    cp ~/.local/share/dkscripture/quotes-la.tsv data/quotes-la.tsv
+
+Move your own `quotes.tsv` aside first, so the Latin copy matches the built-in
+English. The second line of the first block leaves out the CCC. **Never commit CCC text.** `zig build test`
 fails if `data/quotes.tsv` contains any CCC rows; use made-up text in tests.
 
 ## Adding saints / Church Fathers later
@@ -89,5 +107,14 @@ uncomment the `fathers` line in `sources` in `src/main.zig`, and run
 ## Sources
 - Douay-Rheims: Project Gutenberg #1581 (public domain)
 - Roman Catechism: archive.org scan, OCR filtered to clean paragraphs
+- Clementine Vulgate: eBible.org `latVUC` (public domain)
 - CCC: vatican.va. Copyright Libreria Editrice Vaticana. Not included in this
   repository or in the program; `fetch` downloads it for your own use.
+
+## License
+The program code is licensed under the GNU General Public License, version 2
+(GPL-2.0-only); see `LICENSE`.
+
+That license covers the code, not the texts, which keep their own status as
+listed under Sources. The Catechism of the Catholic Church is not part of this
+repository or the program.

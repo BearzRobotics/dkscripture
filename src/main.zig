@@ -4,6 +4,7 @@ const Dir = std.Io.Dir;
 const parse = @import("parse.zig");
 const db = @import("db.zig");
 const latin = @import("latin.zig");
+const vulgate = @import("vulgate.zig");
 const downloader = @import("download.zig");
 
 const Allocator = std.mem.Allocator;
@@ -53,8 +54,28 @@ const required: Requirements = .{
     .ccc_paragraphs = 2865,
 };
 
-/// The finished database, compiled in (see build.zig).
+/// The finished databases, compiled in (see build.zig).
 const embedded_quotes = @embedFile("quotes.tsv");
+const embedded_latin = @embedFile("quotes-la.tsv");
+
+const Language = enum {
+    english,
+    latin,
+
+    fn fileName(l: Language) []const u8 {
+        return switch (l) {
+            .english => "quotes.tsv",
+            .latin => "quotes-la.tsv",
+        };
+    }
+
+    fn builtIn(l: Language) []const u8 {
+        return switch (l) {
+            .english => embedded_quotes,
+            .latin => embedded_latin,
+        };
+    }
+};
 
 const dr_url = "https://www.gutenberg.org/cache/epub/1581/pg1581.txt";
 /// Project Gutenberg's own mirror, for when the main site is unavailable.
@@ -82,8 +103,10 @@ const usage =
     \\  dkscripture fetch [-f]         download the source texts and rebuild the
     \\                                 database. The Bible and Trent are built in;
     \\                                 the Catechism of the Catholic Church needs this
-    \\  dkscripture fetch --latin [-f] download the Latin source texts only (quotes
-    \\                                 cannot be shown in Latin yet)
+    \\  dkscripture --latin [...]      show the Bible in Latin (the catechisms are
+    \\                                 not available in Latin yet)
+    \\  dkscripture fetch --latin [-f] download the Latin source texts and rebuild
+    \\                                 the Latin Bible (optional: it is built in)
     \\  dkscripture build              rebuild the quote database from saved sources
     \\  dkscripture where              show where the data is stored
     \\
@@ -101,7 +124,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var out_buf: [4096]u8 = undefined;
-    var stdout = Io.File.stdout().writer(io, &out_buf);
+    // Streaming, so output goes where the file position is. The default writes
+    // at positions counted from 0, over whatever is already in a redirected file.
+    var stdout = Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &stdout.interface;
     defer out.flush() catch {};
 
@@ -118,9 +143,14 @@ pub fn main(init: std.process.Init) !void {
             fail(out, "unknown fetch option '{s}'\n\n{s}", .{ bad, usage });
         try out.flush();
         if (opts.latin) {
-            latin.fetch(gpa, io, data, opts.force, CurlRunner{ .gpa = gpa, .io = io }) catch |e|
+            latin.fetch(gpa, io, data, opts.force, CurlRunner{ .gpa = gpa, .io = io }) catch |e| {
+                // The Bible comes first, so it may be there even if a
+                // catechism could not be downloaded.
+                if (fileExists(gpa, io, data, "raw/latin/vulgate.zip")) try buildLatin(gpa, io, data, out);
                 return downloadFailed(out, e);
-            try out.print("Saved to {s}/raw/latin\nQuotes cannot be shown in Latin yet.\n", .{data});
+            };
+            try out.print("Saved to {s}/raw/latin\n", .{data});
+            try buildLatin(gpa, io, data, out);
         } else {
             fetch(gpa, io, data, opts.force, CurlRunner{ .gpa = gpa, .io = io }) catch |e|
                 return downloadFailed(out, e);
@@ -244,15 +274,15 @@ fn isCurrentDatabase(body: []const u8) bool {
     return eql(first, db.header);
 }
 
-fn loadDb(gpa: Allocator, io: Io, data: []const u8) !Db {
-    const p = try path(gpa, data, &.{"quotes.tsv"});
+fn loadDb(gpa: Allocator, io: Io, data: []const u8, language: Language) !Db {
+    const p = try path(gpa, data, &.{language.fileName()});
     defer gpa.free(p);
     // A database the user built with `fetch`/`build` wins; otherwise the one
     // compiled into the program is used.
     var from_user = true;
     var body = readAll(gpa, io, p) catch blk: {
         from_user = false;
-        break :blk try gpa.dupe(u8, embedded_quotes);
+        break :blk try gpa.dupe(u8, language.builtIn());
     };
     errdefer gpa.free(body);
     // One written by another version would bring back mistakes since fixed.
@@ -262,7 +292,7 @@ fn loadDb(gpa: Allocator, io: Io, data: []const u8) !Db {
                 "Run `dkscripture build` to update it (or `dkscripture fetch` if that asks for sources).",
             .{p},
         );
-        const builtin_copy = try gpa.dupe(u8, embedded_quotes);
+        const builtin_copy = try gpa.dupe(u8, language.builtIn());
         gpa.free(body);
         body = builtin_copy;
     }
@@ -339,6 +369,7 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
     var all = false;
     var topic: ?usize = null;
     var color: ?bool = null;
+    var language: Language = .english;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -351,6 +382,8 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
             color = false;
         } else if (eql(a, "--color")) {
             color = true;
+        } else if (eql(a, "--latin")) {
+            language = .latin;
         } else if (eql(a, "all")) {
             all = true;
         } else if (sourceIndex(a)) |s| {
@@ -360,12 +393,15 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
         }
     }
 
-    var database = loadDb(gpa, io, data) catch return firstRunHint(out);
+    var database = loadDb(gpa, io, data, language) catch return firstRunHint(out);
     defer database.deinit(gpa);
     const entries = database.entries;
 
     var has: [sources.len]bool = @splat(false);
     for (entries) |e| has[e.source] = true;
+
+    const recent = try loadRecent(gpa, io, data);
+    defer gpa.free(recent);
 
     // Which sources to show.
     var sel: [sources.len]usize = undefined;
@@ -380,26 +416,9 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
             }
         }
     } else {
-        var avail: [sources.len]usize = undefined;
-        var n: usize = 0;
-        for (0..sources.len) |s| {
-            if (has[s]) {
-                avail[n] = s;
-                n += 1;
-            }
-        }
-        if (n == 0) return firstRunHint(out);
-        // Weighted pick (Scripture counts double) so it isn't drowned out.
-        var total: usize = 0;
-        for (avail[0..n]) |s| total += sources[s].weight;
-        var roll = randomBelow(io, total);
-        for (avail[0..n]) |s| {
-            if (roll < sources[s].weight) {
-                sel[0] = s;
-                break;
-            }
-            roll -= sources[s].weight;
-        }
+        if (entries.len == 0) return firstRunHint(out);
+        sel[0] = pickSource(io, entries, recent, topic) orelse
+            return out.writeAll("\n  (no quotes on that topic)\n");
         n_sel = 1;
     }
     // Sources that were asked for but have no quotes yet.
@@ -407,13 +426,10 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
     for (&missing, selected, has) |*m, named, present| m.* = (all or named) and !present;
     if (n_sel == 0) {
         if (!all and !any_named) return firstRunHint(out);
-        try missingNotes(out, missing);
+        try missingNotes(out, missing, language);
         try out.flush();
         std.process.exit(1);
     }
-
-    const recent = try loadRecent(gpa, io, data);
-    defer gpa.free(recent);
 
     // With several sources and no topic given, find a topic they all have.
     if (topic == null and n_sel > 1) {
@@ -463,15 +479,20 @@ fn quoteCommand(init: std.process.Init, args: []const [:0]const u8, data: []cons
         shown[n_shown] = e.id;
         n_shown += 1;
     }
-    try missingNotes(out, missing);
+    try missingNotes(out, missing, language);
     if (n_shown > 0) saveRecent(gpa, io, data, recent, shown[0..n_shown]) catch {};
 }
 
 /// Say how to get each source that is missing. The Catechism of the Catholic
 /// Church is not built in, so `fetch` is how to get it.
-fn missingNotes(out: *Io.Writer, missing: [sources.len]bool) !void {
+fn missingNotes(out: *Io.Writer, missing: [sources.len]bool, language: Language) !void {
     for (sources, missing) |s, is_missing| {
         if (!is_missing) continue;
+        // Never substitute English without saying so.
+        if (language == .latin) {
+            try out.print("  {s} is not available in Latin yet.\n", .{s.name});
+            continue;
+        }
         const command = if (s.kind == .custom) "build" else "fetch";
         try out.print("  No {s} quotes yet. To get them, run: dkscripture {s}\n", .{ s.name, command });
     }
@@ -479,6 +500,28 @@ fn missingNotes(out: *Io.Writer, missing: [sources.len]bool) !void {
 
 fn hasEnv(init: std.process.Init, key: []const u8) bool {
     return init.environ_map.get(key) != null;
+}
+
+/// A random source for a single quote, by weight (Scripture counts double, so
+/// it isn't drowned out). Only sources with a quote on `topic` take part, and
+/// those with one not shown recently come first. Null if no source has any.
+fn pickSource(io: Io, entries: []const Entry, recent: []const u8, topic: ?usize) ?usize {
+    for ([_]bool{ true, false }) |avoid_recent| {
+        var weights: [sources.len]usize = @splat(0);
+        var total: usize = 0;
+        for (&weights, sources, 0..) |*weight, source, s| {
+            if (pickEntry(io, entries, recent, s, topic, avoid_recent) == null) continue;
+            weight.* = source.weight;
+            total += source.weight;
+        }
+        if (total == 0) continue;
+        var roll = randomBelow(io, total);
+        for (weights, 0..) |weight, s| {
+            if (roll < weight) return s;
+            roll -= weight;
+        }
+    }
+    return null;
 }
 
 /// Random entry of source `s` (optionally on `topic`, optionally not recent).
@@ -553,7 +596,7 @@ fn wrap(out: *Io.Writer, text: []const u8, width: usize, indent: []const u8, col
 }
 
 fn listTopics(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
-    var database = loadDb(gpa, io, data) catch return firstRunHint(out);
+    var database = loadDb(gpa, io, data, .english) catch return firstRunHint(out);
     defer database.deinit(gpa);
     try out.print("{s:<14} {s:<32}", .{ "topic", "title" });
     for (sources) |s| try out.print(" {s:>6}", .{s.id});
@@ -574,7 +617,7 @@ fn listTopics(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
     for (database.entries) |e| has[e.source] = true;
     var missing: [sources.len]bool = undefined;
     for (&missing, has) |*m, present| m.* = !present;
-    try missingNotes(out, missing);
+    try missingNotes(out, missing, .english);
 }
 
 // -------------------------------------------------------------------- fetch
@@ -687,6 +730,29 @@ fn buildCommand(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void
                 \\`dkscripture fetch`; add -f to download everything again.
                 \\
             );
+            try out.flush();
+            std.process.exit(1);
+        },
+        else => return e,
+    };
+    if (fileExists(gpa, io, data, "raw/latin/vulgate.zip")) try buildLatin(gpa, io, data, out);
+}
+
+fn fileExists(gpa: Allocator, io: Io, data: []const u8, name: []const u8) bool {
+    const p = path(gpa, data, &.{name}) catch return false;
+    defer gpa.free(p);
+    Dir.cwd().access(io, p, .{}) catch return false;
+    return true;
+}
+
+/// Make the Latin Bible database to match the English one in use.
+fn buildLatin(gpa: Allocator, io: Io, data: []const u8, out: *Io.Writer) !void {
+    var english = try loadDb(gpa, io, data, .english);
+    defer english.deinit(gpa);
+    try Dir.cwd().createDirPath(io, data);
+    vulgate.build(gpa, io, data, english.body, out, .{}) catch |e| switch (e) {
+        error.IncompleteBuild => {
+            try out.writeAll("The Latin database was not changed.\n");
             try out.flush();
             std.process.exit(1);
         },
@@ -909,18 +975,60 @@ test "pickEntry respects source, topic and history" {
     try testing.expectEqual(null, pickEntry(testing.io, &entries, "", 1, 1, false));
 }
 
+/// How often each source is chosen in many tries.
+fn tallySources(entries: []const Entry, recent: []const u8, topic: ?usize) [sources.len]usize {
+    var count: [sources.len]usize = @splat(0);
+    for (0..400) |_| {
+        if (pickSource(testing.io, entries, recent, topic)) |s| count[s] += 1;
+    }
+    return count;
+}
+
+test "a random quote only picks sources that have the topic" {
+    // Topic 0 is in sources 0 and 1; topic 1 only in source 0.
+    const entries = [_]Entry{ testEntry("a", 0, 1), testEntry("b", 1, 1), testEntry("c", 0, 2), testEntry("d", 2, 4) };
+    const only_first = tallySources(&entries, "", 1);
+    try testing.expectEqual(@as(usize, 400), only_first[0]);
+
+    const both = tallySources(&entries, "", 0);
+    try testing.expectEqual(@as(usize, 400), both[0] + both[1]);
+    try testing.expect(both[0] > 0 and both[1] > 0);
+}
+
+test "a random quote keeps Scripture's double weight" {
+    const entries = [_]Entry{ testEntry("a", 0, 1), testEntry("b", 1, 1), testEntry("c", 2, 1) };
+    const count = tallySources(&entries, "", null);
+    // Expected 200, 100 and 100. The bounds are over five deviations wide.
+    try testing.expect(count[0] > 145 and count[0] < 255);
+    try testing.expect(count[1] > 50 and count[1] < 150);
+    try testing.expect(count[2] > 50 and count[2] < 150);
+}
+
+test "a random quote prefers a source with something not seen recently" {
+    const entries = [_]Entry{ testEntry("a", 0, 1), testEntry("b", 1, 1) };
+    try testing.expectEqual(@as(usize, 400), tallySources(&entries, "a\n", 0)[1]);
+    // Everything seen: repeat rather than show nothing.
+    const again = tallySources(&entries, "a\nb\n", 0);
+    try testing.expectEqual(@as(usize, 400), again[0] + again[1]);
+}
+
+test "no source has the topic" {
+    const entries = [_]Entry{testEntry("a", 0, 1)};
+    try testing.expectEqual(null, pickSource(testing.io, &entries, "", 1));
+}
+
 test "a user database replaces the built-in one" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [128]u8 = undefined;
     const data = try tmpData(&tmp, &buf);
 
-    var builtin_db = try loadDb(testing.allocator, testing.io, data);
+    var builtin_db = try loadDb(testing.allocator, testing.io, data, .english);
     defer builtin_db.deinit(testing.allocator);
     try testing.expect(builtin_db.entries.len > 1000);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "quotes.tsv", .data = db.header ++ "\nid1\tccc\tmercy,nonsense\tMine\tMy text\nid2\tunknown\tmercy\tr\tt\n" });
-    var user_db = try loadDb(testing.allocator, testing.io, data);
+    var user_db = try loadDb(testing.allocator, testing.io, data, .english);
     defer user_db.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), user_db.entries.len);
     try testing.expectEqualStrings("Mine", user_db.entries[0].ref);
@@ -944,7 +1052,7 @@ test "an outdated or empty user database is not used" {
         var buf: [128]u8 = undefined;
         const data = try tmpData(&tmp, &buf);
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "quotes.tsv", .data = old });
-        var database = try loadDb(testing.allocator, testing.io, data);
+        var database = try loadDb(testing.allocator, testing.io, data, .english);
         defer database.deinit(testing.allocator);
         try testing.expect(database.entries.len > 1000);
         // The file itself is left alone.
@@ -956,7 +1064,7 @@ test "an outdated or empty user database is not used" {
 
 /// The red spans of one built-in verse, joined with "|".
 fn redWords(ref: []const u8, out: []u8) ![]const u8 {
-    var database = try loadDb(testing.allocator, testing.io, "/dev/null/none");
+    var database = try loadDb(testing.allocator, testing.io, "/dev/null/none", .english);
     defer database.deinit(testing.allocator);
     var w = Io.Writer.fixed(out);
     for (database.entries) |e| {
@@ -989,7 +1097,7 @@ test "built-in red letters: other speakers and narration are not red" {
 }
 
 test "built-in red letters match the reviewed table exactly" {
-    var database = try loadDb(testing.allocator, testing.io, "/dev/null/none");
+    var database = try loadDb(testing.allocator, testing.io, "/dev/null/none", .english);
     defer database.deinit(testing.allocator);
     var in_database: usize = 0;
     for (database.entries) |e| in_database += std.mem.count(u8, e.text, &.{db.christ_on});
@@ -1047,10 +1155,10 @@ test "missing sources say how to get them" {
     var buf: [512]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     var missing: [sources.len]bool = @splat(false);
-    try missingNotes(&w, missing);
+    try missingNotes(&w, missing, .english);
     try testing.expectEqualStrings("", w.buffered());
     missing[sourceIndex("ccc").?] = true;
-    try missingNotes(&w, missing);
+    try missingNotes(&w, missing, .english);
     try testing.expectEqualStrings("  No Catechism of the Catholic Church quotes yet. To get them, run: dkscripture fetch\n", w.buffered());
 }
 
@@ -1121,6 +1229,56 @@ test "damaged English downloads are recognised" {
     try testing.expect(!isCccPage("<html><a href=__P2.HTM></a>"));
 }
 
+test "the built-in Latin Bible matches the English one" {
+    var english = try loadDb(testing.allocator, testing.io, "/dev/null/none", .english);
+    defer english.deinit(testing.allocator);
+    var latin_db = try loadDb(testing.allocator, testing.io, "/dev/null/none", .latin);
+    defer latin_db.deinit(testing.allocator);
+    try testing.expect(isCurrentDatabase(embedded_latin));
+
+    var by_id = std.StringHashMap(Entry).init(testing.allocator);
+    defer by_id.deinit();
+    for (english.entries) |e| try by_id.put(e.id, e);
+    var books = std.StringHashMap(void).init(testing.allocator);
+    defer books.deinit();
+    for (latin_db.entries) |e| {
+        // Same id (so history is shared), source and topics; Latin text, no red.
+        const twin = by_id.get(e.id) orelse return error.NoEnglishTwin;
+        try testing.expectEqual(sourceIndex("dr").?, e.source);
+        try testing.expectEqualStrings(twin.topics, e.topics);
+        try testing.expect(std.mem.endsWith(u8, e.ref, " (Vulgata Clementina)"));
+        try testing.expect(!std.mem.eql(u8, twin.text, e.text));
+        try testing.expect(std.mem.indexOfAny(u8, e.text, "[]\x01\x02") == null);
+        const colon = std.mem.indexOfScalar(u8, e.ref, ':').?;
+        try books.put(e.ref[0..std.mem.lastIndexOfScalar(u8, e.ref[0..colon], ' ').?], {});
+    }
+    try testing.expectEqual(@as(u32, 73), books.count());
+    var dr: usize = 0;
+    for (english.entries) |e| {
+        if (e.source == sourceIndex("dr").?) dr += 1;
+    }
+    try testing.expectEqual(dr - 25, latin_db.entries.len); // left out: see vulgate_map.tsv
+}
+
+test "built-in Latin: known verses" {
+    var latin_db = try loadDb(testing.allocator, testing.io, "/dev/null/none", .latin);
+    defer latin_db.deinit(testing.allocator);
+    for ([_][2][]const u8{
+        .{ "Ioannes 3:16", "Sic enim Deus dilexit mundum" },
+        .{ "I ad Corinthios 13:4", "Caritas patiens est" },
+        .{ "I Ioannis 4:16", "Deus caritas est" },
+        .{ "Iudith 4:8", "Et clamavit omnis populus ad Dominum" },
+        .{ "Psalmus 113:21", "Benedixit omnibus qui timent Dominum" },
+        .{ "Tobias 7:5", "Cumque multa bona loqueretur de eo" },
+    }) |want| {
+        for (latin_db.entries) |e| {
+            if (!std.mem.startsWith(u8, e.ref, want[0]) or !std.mem.startsWith(u8, e.ref[want[0].len..], " (")) continue;
+            try testing.expect(std.mem.indexOf(u8, e.text, want[1]) != null);
+            break;
+        } else return error.VerseNotFound;
+    }
+}
+
 test "fetch options" {
     var bad: []const u8 = "";
     try testing.expectEqual(FetchOptions{}, try parseFetchArgs(&.{}, &bad));
@@ -1176,7 +1334,7 @@ test "build writes a database from complete sources" {
     var w = Io.Writer.fixed(&log);
     try build(testing.allocator, testing.io, data, &w, one_each);
 
-    var database = try loadDb(testing.allocator, testing.io, data);
+    var database = try loadDb(testing.allocator, testing.io, data, .english);
     defer database.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 4), database.entries.len);
     try testing.expectEqualStrings("Matthew 5:7 (Douay-Rheims)", database.entries[0].ref);
@@ -1329,4 +1487,5 @@ test {
     _ = db;
     _ = latin;
     _ = downloader;
+    _ = vulgate;
 }

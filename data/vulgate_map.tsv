@@ -1,0 +1,168 @@
+# How Douay-Rheims verses pair with the Clementine Vulgate.
+# Elsewhere a verse pairs with the same book, chapter and verse number.
+#
+#   chapter<TAB>Book c          The two number or divide this chapter
+#                               differently: ONLY the verses listed pair.
+#   Book c:v<TAB>n<TAB>words    Checked by eye: this English verse, which starts
+#                               with these words, is Latin verse n.
+#   Book c:v<TAB>-              No Latin verse holds just this verse: omit it.
+chapter	2 Kings 13
+2 Kings 13:1	1	And it came to pass after this
+2 Kings 13:2	2	And he was exceedingly fond of
+2 Kings 13:3	3	Now Amnon had a friend, named
+2 Kings 13:14	14	But he would not hearken to he
+2 Kings 13:15	15	Then Amnon hated her with an e
+2 Kings 13:24	24	And he came to the king, and s
+2 Kings 13:28	28	And Absalom had commanded his
+2 Kings 13:29	29	And the servants of Absalom di
+2 Kings 13:33	33	Now therefore let not my lord
+chapter	Tobias 7
+Tobias 7:1	1	And they went in to Raguel, an
+Tobias 7:2	2	And Raguel looking upon Tobias
+Tobias 7:6	5	And when he was speaking many
+Tobias 7:9	9	And after they had spoken, Rag
+Tobias 7:10	10	Tobias said: I will not eat no
+Tobias 7:13	13	Then Raguel said: I doubt not
+Tobias 7:18	18	And Raguel called to him Anna
+Tobias 7:20	20	And she said to her: Be of goo
+chapter	Judith 4
+Judith 4:7	8	And all the people cried to th
+Judith 4:11	12	Saying: Know ye that the Lord
+Judith 4:14	15	So they being moved by this ex
+chapter	Psalms 9
+Psalms 9:2	2	I will give praise to thee, O
+Psalms 9:3	3	I will be glad, and rejoice in
+Psalms 9:5	5	For thou hast maintained my ju
+Psalms 9:9	9	And he shall judge the world i
+Psalms 9:10	10	And the Lord is become a refug
+Psalms 9:11	11	And let them trust in thee who
+Psalms 9:13	13	For requiring their blood, he
+Psalms 9:14	14	Have mercy on me, O Lord: see
+Psalms 9:15	15	Thou that liftest me up from t
+Psalms 9:17	17	The Lord shall be known when h
+Psalms 9:18	18	The wicked shall be turned int
+Psalms 9:19	19	For the poor man shall not be
+chapter	Psalms 15
+Psalms 15:1	1	The inscription of a title to
+Psalms 15:7	7	I will bless the Lord, who hat
+Psalms 15:9	9	Therefore my heart hath been g
+chapter	Psalms 19
+Psalms 19:2	2	May the Lord hear thee in the
+Psalms 19:6	6	We will rejoice in thy salvati
+Psalms 19:8	8	Some trust in chariots, and so
+chapter	Psalms 28
+Psalms 28:2	2	Bring to the Lord glory and ho
+Psalms 28:4	4	The voice of the Lord is in po
+Psalms 28:6	6	And shall reduce them to piece
+chapter	Psalms 42
+Psalms 42:2	2	For thou art God my strength:
+Psalms 42:3	3	Send forth thy light and thy t
+chapter	Psalms 113
+Psalms 113:2	10	For thy mercy, and for thy tru
+Psalms 113:8	16	Let them that make them become
+Psalms 113:9	17	The house of Israel hath hoped
+Psalms 113:10	18	The house of Aaron hath hoped
+Psalms 113:11	19	They that fear the Lord have h
+Psalms 113:13	21	He hath blessed all that fear
+Psalms 113:17	25	The dead shall not praise thee
+chapter	Psalms 115
+Psalms 115:10	1	I have believed, therefore hav
+Psalms 115:13	4	I will take the chalice of sal
+Psalms 115:15	6	Precious in the sight of the L
+Psalms 115:17	8	I will sacrifice to thee the s
+chapter	Psalms 125
+Psalms 125:2	2	Then was our mouth filled with
+Psalms 125:3	3	The Lord hath done great thing
+chapter	Psalms 135
+Psalms 135:1	1	Alleluia. Praise the Lord, for
+Psalms 135:3	3	Praise ye the Lord of lords: f
+Psalms 135:4	4	Who alone doth great wonders:
+Psalms 135:5	5	Who made the heavens in unders
+Psalms 135:6	6	Who established the earth abov
+Psalms 135:9	9	The moon and the stars to rule
+Psalms 135:10	10	Who smote Egypt with their fir
+Psalms 135:11	11	Who brought out Israel from am
+Psalms 135:12	12	With a mighty hand and with a
+Psalms 135:13	13	Who divided the Red Sea into p
+Psalms 135:14	14	And brought out Israel through
+Psalms 135:15	15	And overthrew Pharao and his h
+Psalms 135:16	16	Who led his people through the
+Psalms 135:19	19	Sehon king of the Amorrhites:
+Psalms 135:21	21	And he gave their land for an
+Psalms 135:22	22	For an inheritance to his serv
+Psalms 135:23	23	For he was mindful of us in ou
+Psalms 135:24	24	And he redeemed us from our en
+Psalms 135:25	25	Who giveth food to all flesh:
+chapter	Psalms 147
+Psalms 147:12	1	Alleluia. Praise the Lord, O J
+Psalms 147:14	3	Who hath placed peace in thy b
+chapter	Psalms 150
+Psalms 150:1	1	Alleluia. Praise ye the Lord i
+Psalms 150:2	2	Praise ye him for his mighty a
+Psalms 150:3	3	Praise him with the sound of t
+Psalms 150:4	4	Praise him with timbrel and ch
+chapter	Ecclesiasticus 29
+Ecclesiasticus 29:1	1	He that sheweth mercy, lendeth
+Ecclesiasticus 29:2	2	Lend to thy neighbour in the t
+Ecclesiasticus 29:3	3	Keep thy word, and deal faithf
+Ecclesiasticus 29:9	9	And he will pay him with repro
+Ecclesiasticus 29:10	10	Many have refused to lend, not
+Ecclesiasticus 29:11	11	But yet towards the poor be th
+Ecclesiasticus 29:12	12	Help the poor because of the c
+Ecclesiasticus 29:14	14	Place thy treasure in the comm
+Ecclesiasticus 29:15	15	Shut up alms in the heart of t
+Ecclesiasticus 29:18	19	A good man is surety for his n
+Ecclesiasticus 29:21	22	A sinner attributeth to himsel
+Ecclesiasticus 29:22	23	A man is surety for his neighb
+Ecclesiasticus 29:25	26	A sinner that transgresseth th
+Ecclesiasticus 29:26	27	Recover thy neighbour accordin
+Ecclesiasticus 29:28	29	Better is the poor man’s fare
+Ecclesiasticus 29:30	31	It is a miserable life to go a
+Ecclesiasticus 29:34	35	These things are grievous to a
+chapter	Isaias 45
+Isaias 45:3	3	And I will give thee hidden tr
+Isaias 45:7	7	I form the light, and create d
+Isaias 45:12	12	I made the earth: and I create
+Isaias 45:15	15	Verily thou art a hidden God,
+Isaias 45:17	17	Israel is saved in the Lord wi
+Isaias 45:22	22	Be converted to me, and you sh
+Isaias 45:26	25	In the Lord shall all the seed
+chapter	Isaias 46
+Isaias 46:6	6	You that contribute gold out o
+Isaias 46:8	8	Remember this, and be ashamed:
+Isaias 46:12	13	I have brought my justice near
+chapter	Amos 9
+Amos 9:2	2	Though they go down even to he
+Amos 9:10	10	All the sinners of my people s
+chapter	1 Thessalonians 4
+1 Thessalonians 4:2	2	For you know what precepts I h
+1 Thessalonians 4:3	3	For this is the will of God, y
+1 Thessalonians 4:4	4	That every one of you should k
+1 Thessalonians 4:5	5	Not in the passion of lust, li
+1 Thessalonians 4:8	8	Therefore, he that despiseth t
+1 Thessalonians 4:9	9	But as touching the charity of
+1 Thessalonians 4:12	13	And we will not have you ignor
+1 Thessalonians 4:13	14	For if we believe that Jesus d
+chapter	2 Thessalonians 2
+2 Thessalonians 2:3	3	Let no man deceive you by any
+2 Thessalonians 2:4	4	Who opposeth and is lifted up
+2 Thessalonians 2:7	7	For the mystery of iniquity al
+2 Thessalonians 2:9	9	Whose coming is according to t
+2 Thessalonians 2:11	12	That all may be judged who hav
+2 Thessalonians 2:13	14	Whereunto also he hath called
+2 Thessalonians 2:14	15	Therefore, brethren, stand fas
+2 Thessalonians 2:15	16	Now our Lord Jesus Christ hims
+Leviticus 11:46	-
+1 Kings 24:15	-
+Esther 13:7	-
+Psalms 37:12	-
+Psalms 38:12	-
+Psalms 88:38	-
+Psalms 108:22	-
+Ecclesiasticus 1:1	-
+Ecclesiasticus 33:1	-
+Ecclesiasticus 33:2	-
+Matthew 1:6	-
+Matthew 2:15	-
+Matthew 16:4	-
+Acts 8:7	-

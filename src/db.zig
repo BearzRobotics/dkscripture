@@ -75,15 +75,65 @@ pub fn topicIndex(slug: []const u8) ?usize {
 }
 
 const longest_prefix = blk: {
-    @setEvalBranchQuota(10_000);
+    @setEvalBranchQuota(100_000);
     var longest: usize = 0;
-    for (topics) |t| {
-        for (t.stems) |stem| {
-            if (stem[stem.len - 1] == '*') longest = @max(longest, stem.len - 1);
+    for (topics, latin_topics) |t, l| {
+        for ([_][]const []const u8{ t.stems, l.stems }) |stems| {
+            for (stems) |stem| {
+                if (stem[stem.len - 1] == '*') longest = @max(longest, stem.len - 1);
+            }
         }
     }
     break :blk longest;
 };
+
+/// Latin words for the same topics, in the same order, written with `i` for
+/// `j`. Latin words that mean something else here are listed form by form:
+/// `dilig*` would match "diligenter" (carefully), and `fidel*` the "fideles"
+/// (the faithful) addressed on every page.
+pub const latin_topics = [_]struct { slug: []const u8, stems: []const []const u8 }{
+    .{ .slug = "love", .stems = &.{ "caritas", "caritatis", "caritati", "caritatem", "caritate", "charit*", "dilectio*", "dilectus", "dilecti", "dilectum", "diligere", "diligit", "diligunt", "diligimus", "diligamus", "diligatis", "diligas", "diliges", "dilexit", "amor", "amoris", "amorem", "amore", "amare", "amamus", "amant", "proximum", "proximi", "proximo", "proximos" } },
+    .{ .slug = "faith", .stems = &.{ "fides", "fidei", "fidem", "fide", "credere", "credimus", "credo", "credit", "credunt", "credendum", "credenda", "credatur", "credant" } },
+    .{ .slug = "hope", .stems = &.{ "spes", "spei", "spem", "spe", "speramus", "sperare", "sperant", "sperandum", "fiducia*", "confidere", "confidimus", "confidant", "confidentia*" } },
+    .{ .slug = "mercy", .stems = &.{ "misericor*", "miseratio*", "miseretur", "miserere" } },
+    .{ .slug = "forgiveness", .stems = &.{ "remissio*", "remittit", "remittuntur", "remittere", "remitti", "remitte", "remittantur", "venia", "veniae", "ignoscere", "ignoscit", "indulgenti*", "dimittere", "dimitte", "dimittit", "dimittimus", "absolutio*", "absolvit", "absolvere" } },
+    .{ .slug = "repentance", .stems = &.{ "poeniten*", "paeniten*", "contriti*", "conversio*", "resipisc*" } },
+    .{ .slug = "sin", .stems = &.{ "peccat*", "peccare", "peccant", "peccamus", "iniquitat*", "scelus", "sceleris", "scelere", "scelera", "scelerum", "sceleribus", "vitia", "vitiorum", "vitiis", "flagiti*" } },
+    .{ .slug = "prayer", .stems = &.{ "oratio", "orationis", "orationi", "orationem", "oratione", "orationes", "orationibus", "orare", "oramus", "orat", "orant", "orandum", "orandi", "precatio*", "preces", "precibus", "precamur", "deprecat*", "invocatio*", "petitio*" } },
+    .{ .slug = "humility", .stems = &.{"humil*"} },
+    .{ .slug = "pride", .stems = &.{ "superbia*", "superbus", "superbi", "superbis", "superbos", "arrogan*", "elationem" } },
+    .{ .slug = "suffering", .stems = &.{ "passio", "passionis", "passioni", "passionem", "passione", "patien*", "patitur", "pati", "passus", "crux", "crucis", "crucem", "cruci", "cruce", "tribulatio*", "afflict*", "persecutio*", "martyr*" } },
+    .{ .slug = "peace", .stems = &.{ "pax", "pacis", "paci", "pacem", "pace", "pacific*", "reconcili*" } },
+    .{ .slug = "wisdom", .stems = &.{ "sapientia*", "sapiens", "sapientis", "sapientes", "prudentia*", "prudens", "intelligentia*" } },
+    .{ .slug = "truth", .stems = &.{ "veritas", "veritatis", "veritati", "veritatem", "veritate", "verax" } },
+    .{ .slug = "justice", .stems = &.{ "iustitia*", "iustus", "iusti", "iustis", "iustos", "iustorum", "iustificat*", "iustificatio*" } },
+    .{ .slug = "wealth", .stems = &.{ "pauper*", "divitia*", "divitiis", "dives", "divites", "divitibus", "eleemosyn*", "avaritia*", "avarus", "avari", "opes", "opibus", "thesaur*", "pecunia*" } },
+    .{ .slug = "eucharist", .stems = &.{ "eucharisti*", "calix", "calicis", "calicem", "calice", "consecrat*", "viaticum", "transubstantiat*" } },
+    .{ .slug = "baptism", .stems = &.{ "baptism*", "baptiz*", "regenerat*" } },
+    // Not "apostolus" or "apostoli": "the Apostle" is how St. Paul is quoted.
+    .{ .slug = "church", .stems = &.{ "ecclesia*", "apostolos", "apostolorum", "apostolica", "apostolicae", "apostolicam", "pontif*", "episcop*" } },
+    .{ .slug = "mary", .stems = &.{ "maria", "mariae", "mariam", "virgo", "virginis", "virgini", "virginem", "virgine" } },
+    .{ .slug = "spirit", .stems = &.{ "spiritus", "spiritui", "spiritum", "spiritu", "paraclet*" } },
+    .{ .slug = "grace", .stems = &.{ "gratia", "gratiae", "gratiam", "sanctificans", "sanctificat*" } },
+    .{ .slug = "salvation", .stems = &.{ "salus", "salutis", "saluti", "salutem", "salute", "salvator*", "salvare", "salvos", "salvi", "redemptio*", "redemptor*", "redemit", "redimere", "redempti" } },
+    .{ .slug = "eternal", .stems = &.{ "aetern*", "resurrect*", "immortalit*", "immortalis", "beatitud*", "caelesti*", "coelesti*" } },
+    .{ .slug = "death", .stems = &.{ "mors", "mortis", "morti", "mortem", "morte", "mortuus", "mortui", "mortuos", "mortuorum", "mori", "moritur", "inferi", "inferos", "inferorum", "inferis", "damnati*", "purgatori*" } },
+    .{ .slug = "commandments", .stems = &.{ "mandatum", "mandata", "mandati", "mandato", "mandatis", "mandatorum", "praecept*", "lex", "legis", "legem", "lege", "leges", "legum", "legibus", "oboedi*", "obedi*", "obtemper*", "decalog*" } },
+    .{ .slug = "family", .stems = &.{ "matrimoni*", "coniug*", "uxor*", "nupti*", "parentes", "parentum", "parentibus", "maritus", "mariti", "maritum" } },
+    .{ .slug = "fear", .stems = &.{ "timor*", "timere", "timeo", "timet", "timent", "timeamus", "metus", "metum", "metu", "reverenti*" } },
+    .{ .slug = "joy", .stems = &.{ "gaudi*", "gaudere", "laetiti*", "laetari", "laetantur", "iucundit*", "exsult*", "exult*" } },
+    .{ .slug = "discipline", .stems = &.{ "ieiuni*", "abstinen*", "temperantia*", "castitas", "castitatis", "castitatem", "castitate", "continentia*", "mortificat*" } },
+    .{ .slug = "praise", .stems = &.{ "laus", "laudis", "laudem", "laude", "laudes", "laudibus", "laudare", "laudant", "laudemus", "adorat*", "adorare", "adoramus", "cultus", "cultum", "venerati*" } },
+    .{ .slug = "scripture", .stems = &.{ "scriptur*", "traditio*", "evangeli*", "prophet*", "litterae", "litteris" } },
+    .{ .slug = "angels", .stems = &.{ "angel*", "archangel*", "cherubim", "seraphim" } },
+    .{ .slug = "temptation", .stems = &.{ "tentatio*", "tentare", "tentamur", "tentant", "diabol*", "daemon*", "satan*" } },
+};
+
+comptime {
+    @setEvalBranchQuota(100_000);
+    std.debug.assert(latin_topics.len == topics.len);
+    for (topics, latin_topics) |t, l| std.debug.assert(std.mem.eql(u8, t.slug, l.slug));
+}
 
 fn isOtherFast(before: []const u8, after: []const u8) bool {
     for ([_][]const u8{ "asleep", "bound", "to ", "shut", "closed", "tied", "by " }) |w| {
@@ -103,14 +153,27 @@ pub const Classifier = struct {
     prefix: std.StringHashMap(u64),
 
     pub fn init(gpa: Allocator) !Classifier {
+        var stems: [topics.len][]const []const u8 = undefined;
+        for (topics, &stems) |t, *s| s.* = t.stems;
+        return initStems(gpa, &stems);
+    }
+
+    /// For Latin text.
+    pub fn initLatin(gpa: Allocator) !Classifier {
+        var stems: [topics.len][]const []const u8 = undefined;
+        for (latin_topics, &stems) |t, *s| s.* = t.stems;
+        return initStems(gpa, &stems);
+    }
+
+    fn initStems(gpa: Allocator, topic_stems: []const []const []const u8) !Classifier {
         var c: Classifier = .{
             .exact = std.StringHashMap(u64).init(gpa),
             .prefix = std.StringHashMap(u64).init(gpa),
         };
         errdefer c.deinit();
-        for (topics, 0..) |t, i| {
+        for (topic_stems, 0..) |list, i| {
             const bit = @as(u64, 1) << @intCast(i);
-            for (t.stems) |stem| {
+            for (list) |stem| {
                 if (stem[stem.len - 1] == '*') {
                     const g = try c.prefix.getOrPut(stem[0 .. stem.len - 1]);
                     g.value_ptr.* = (if (g.found_existing) g.value_ptr.* else 0) | bit;
@@ -328,4 +391,21 @@ test "chastising is not fasting, and neither is being fast asleep" {
     for ([_][]const u8{ "When you fast.", "A chaste life.", "They proclaimed a fast." }) |s| {
         try std.testing.expectEqual(discipline, cl.classify(s)[0]);
     }
+}
+
+test "latin topics" {
+    var cl = try Classifier.initLatin(std.testing.allocator);
+    defer cl.deinit();
+    for ([_][2][]const u8{
+        .{ "Beati misericordes, quoniam misericordiam consequentur.", "mercy" },
+        .{ "Orare sine intermissione.", "prayer" },
+        .{ "Baptizati sumus.", "baptism" },
+        .{ "In matrimonio coniuges.", "family" },
+    }) |c| {
+        try std.testing.expectEqual(@as(?u8, @intCast(topicIndex(c[1]).?)), cl.classify(c[0])[0]);
+    }
+    // Quoting "the Apostle" (St. Paul) is not writing about the Church.
+    try std.testing.expectEqual(@as(?u8, null), cl.classify("Inquit Apostolus.")[0]);
+    // "Carefully" is not love, and "the faithful" are not the topic of faith.
+    try std.testing.expectEqual(@as(?u8, null), cl.classify("Diligenter fideles docendi sunt.")[0]);
 }

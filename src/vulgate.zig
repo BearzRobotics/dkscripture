@@ -311,6 +311,7 @@ pub const Requirements = struct {
     verses: usize = 35_809,
     quotes: usize = 9_700,
     ccc: latin_texts.CccRequirements = .{},
+    trent: latin_texts.TrentRequirements = .{},
 };
 
 /// Read the Latin downloads and write `<data>/quotes-la.tsv`. On
@@ -345,6 +346,11 @@ pub fn build(gpa: Allocator, io: Io, data: []const u8, english: []const u8, out:
 
     var rows: std.ArrayList(u8) = .empty;
     try rows.appendSlice(arena, bible);
+    const trent_dir = try std.fmt.allocPrint(arena, "{s}/raw/latin/trent", .{data});
+    if (Dir.cwd().access(io, trent_dir, .{})) {
+        try latin_texts.addTrent(arena, io, data, &rows, out, need.trent);
+    } else |_| {}
+
     const ccc_index = try std.fmt.allocPrint(arena, "{s}/raw/latin/ccc/index_lt.htm", .{data});
     if (Dir.cwd().access(io, ccc_index, .{})) {
         try latin_texts.addCcc(arena, io, data, &rows, english, out, need.ccc);
@@ -522,6 +528,13 @@ test "an incomplete Latin build keeps the old database" {
     defer testing.allocator.free(still);
     try testing.expectEqualStrings("old", still);
     try tmp.dir.deleteTree(testing.io, "raw/latin/ccc");
+
+    // So does an incomplete Latin Trent download.
+    try tmp.dir.createDirPath(testing.io, "raw/latin/trent");
+    w.end = 0;
+    try testing.expectError(error.IncompleteBuild, build(testing.allocator, testing.io, data, sample_english, &w, small));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Latin Trent") != null);
+    try tmp.dir.deleteTree(testing.io, "raw/latin/trent");
 
     w.end = 0;
     try build(testing.allocator, testing.io, data, sample_english, &w, small);

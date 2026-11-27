@@ -62,13 +62,23 @@ colour options. English is never substituted.
 |---|---|
 | Bible (Clementine Vulgate) | Built in |
 | Catechism of the Catholic Church | On your machine, after `dkscripture fetch` and then `dkscripture fetch --latin` |
-| Catechism of the Council of Trent | Not available (see below) |
+| Catechism of the Council of Trent | On your machine, after `dkscripture fetch --latin` |
 
 Words of Christ are not red in Latin yet. Topic names stay in English. A quote
 you have seen in one language counts as seen in the other.
 
-**Latin Trent:** the only copy found is machine-read from an 1851 printing, with
-too many reading errors to show cleanly. `fetch --latin` saves it anyway.
+**Latin Trent (Roman Catechism):** the text comes from
+[Biblia Clerus](https://www.clerus.org/bibliaclerusonline/de/dqd.htm), which
+takes it from a 1989 scholarly edition (Libreria Editrice Vaticana and the
+University of Navarra). The 1566 text is public domain; that edition may have
+its own rights, so it is **download-only**: do not redistribute it.
+
+That text has a few scanning errors. Only excerpts that were checked against old
+printings are shown; the program holds their fingerprints, not their text. An
+excerpt the website changes is dropped, and if more than 1% change, or a page is
+missing or damaged, nothing is saved. The check covers words, not punctuation or
+capitals. Its quotes have their own history and topics (from Latin keywords, in
+`src/db.zig`), separate from the English Trent ones.
 
 **Latin CCC:** paragraphs share their numbers with the English ones, and take
 their topics. Long paragraphs are shortened separately in each language, so the
@@ -85,8 +95,9 @@ the sources under `raw/latin/` in the data directory and rebuilds the Latin
 database. `build` also rebuilds it when the Vulgate has been downloaded.
 
 - `vulgate.zip`: Clementine Vulgate from eBible.org (public domain)
-- `trent.txt`: scanned text of an 1851 printing of the Roman Catechism, from
-  archive.org. The scan also holds a later editor's headings and notes.
+- `trent/`: the 27 Biblia Clerus pages of the Latin Roman Catechism (see above).
+  `trent-candidates.tsv` holds every excerpt read from them, **including
+  unchecked ones**; it is only used to check new text.
 - `ccc/`: the Latin Catechism of the Catholic Church from vatican.va.
   **Copyright Libreria Editrice Vaticana**, not public domain. It is only
   downloaded to your machine and is not part of the program.
@@ -105,7 +116,7 @@ After a change to parsing or topics, raise the version in `db.header`, then:
 The Latin database is made from the English one. After updating it:
 
     dkscripture fetch --latin      # uses data/quotes.tsv if you have no own database
-    grep -v $'\tccc\t' ~/.local/share/dkscripture/quotes-la.tsv > data/quotes-la.tsv
+    grep -vP '\t(ccc|trent)\t' ~/.local/share/dkscripture/quotes-la.tsv > data/quotes-la.tsv
 
 Move your own `quotes.tsv` aside first, so the Latin copy matches the built-in
 English. The second line of the first block leaves out the CCC. **Never commit CCC text.** `zig build test`
@@ -127,6 +138,7 @@ uncomment the `fathers` line in `sources` in `src/main.zig`, and run
 - Douay-Rheims: Project Gutenberg #1581 (public domain)
 - Roman Catechism: archive.org scan, OCR filtered to clean paragraphs
 - Clementine Vulgate: eBible.org `latVUC` (public domain)
+- Latin Roman Catechism: clerus.org (1989 edition; download-only)
 - CCC: vatican.va. Copyright Libreria Editrice Vaticana. Not included in this
   repository or in the program; `fetch` downloads it for your own use.
 

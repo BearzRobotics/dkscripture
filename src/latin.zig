@@ -12,7 +12,13 @@ const Item = downloader.Item;
 const download = downloader.download;
 
 const vulgate_url = "https://ebible.org/Scriptures/latVUC_vpl.zip";
-const trent_url = "https://archive.org/download/bub_gb_Ay1MAAAAYAAJ/bub_gb_Ay1MAAAAYAAJ_djvu.txt";
+/// The Latin Roman Catechism as text, in Biblia Clerus (clerus.org).
+const trent_base = "https://www.clerus.org/bibliaclerusonline/de/";
+const trent_pages = [_][]const u8{
+    "dqd.htm", "dqe.htm", "dqf.htm", "dqg.htm", "dqh.htm", "dqi.htm", "dqj.htm", "dqk.htm", "dql.htm",
+    "dqm.htm", "dqn.htm", "dqo.htm", "dqp.htm", "dqq.htm", "dqr.htm", "dqs.htm", "dqt.htm", "dqu.htm",
+    "dqv.htm", "dqw.htm", "dqx.htm", "dqy.htm", "dqz.htm", "dq0.htm", "dq1.htm", "dq2.htm", "dq3.htm",
+};
 const ccc_base = "https://www.vatican.va/archive/catechism_lt/";
 const ccc_index = "index_lt.htm";
 
@@ -23,9 +29,8 @@ fn isZip(body: []const u8) bool {
     return std.mem.startsWith(u8, body, "PK\x03\x04") and std.mem.indexOf(u8, body, "PK\x05\x06") != null;
 }
 
-fn isTrentText(body: []const u8) bool {
-    return body.len >= 1_200_000 and !downloader.startsLikeMarkup(body) and
-        std.mem.indexOf(u8, body, "PAROCHOS") != null;
+fn isTrentPage(body: []const u8) bool {
+    return downloader.isWholeHtml(body) and std.mem.indexOf(u8, body, "Catechismus Romanus") != null;
 }
 
 fn isCccIndex(body: []const u8) bool {
@@ -90,6 +95,91 @@ pub fn cccPageNames(gpa: Allocator, index_html: []const u8) ![][]const u8 {
     return names.toOwnedSlice(gpa);
 }
 
+// ------------------------------------------------- the Latin Trent rows
+
+/// SHA-256 fingerprints of the excerpts checked against old printings (see
+/// docs/spec.md). Only the fingerprints are kept here, not the text.
+const verified_trent = @embedFile("latin_trent_verified.txt");
+
+pub const TrentRequirements = struct {
+    verified: []const u8 = verified_trent,
+    /// Of the checked excerpts, the percentage the pages must still contain.
+    percent_found: usize = 99,
+};
+
+const Fingerprint = [std.crypto.hash.sha2.Sha256.digest_length * 2]u8;
+
+/// Of a `reference<TAB>text` line.
+fn fingerprint(line: []const u8) Fingerprint {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(line, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Append a Latin row for each candidate (`reference<TAB>text` line) whose
+/// fingerprint was checked and which has a topic. Text that differs in any way
+/// from what was checked is left out.
+pub fn verifiedTrent(gpa: Allocator, rows: *std.ArrayList(u8), candidates: []const u8, verified: []const u8) !struct { found: usize, listed: usize, added: usize } {
+    var wanted = std.StringHashMap(void).init(gpa);
+    defer wanted.deinit();
+    var list = std.mem.splitScalar(u8, verified, '\n');
+    while (list.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, " \r");
+        if (line.len == @sizeOf(Fingerprint)) try wanted.put(line, {});
+    }
+    const listed = wanted.count();
+
+    var passed: std.ArrayList(u8) = .empty;
+    defer passed.deinit(gpa);
+    var found: usize = 0;
+    var lines = std.mem.splitScalar(u8, candidates, '\n');
+    while (lines.next()) |line| {
+        // Removing it also stops a repeated excerpt being added twice.
+        if (!wanted.remove(&fingerprint(line))) continue;
+        found += 1;
+        try passed.appendSlice(gpa, line);
+        try passed.append(gpa, '\n');
+    }
+    var classifier = try db.Classifier.initLatin(gpa);
+    defer classifier.deinit();
+    const added = try db.addCandidates(gpa, &classifier, rows, "trent", passed.items);
+    return .{ .found = found, .listed = listed, .added = added };
+}
+
+/// Read the downloaded pages and append the checked excerpts. All candidates are
+/// also saved to `raw/latin/trent-candidates.tsv`, for checking new text.
+pub fn addTrent(gpa: Allocator, io: Io, data: []const u8, rows: *std.ArrayList(u8), out: *Io.Writer, need: TrentRequirements) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir = try std.fmt.allocPrint(arena, "{s}/raw/latin/trent", .{data});
+    var candidates: parse.Quotes = .empty;
+    var seen = std.StringHashMap(void).init(arena);
+    for (trent_pages) |name| {
+        const page = try readPage(arena, io, "Latin Trent", dir, name, isTrentPage, out);
+        // The wrong page under this name would quietly lose its quotes.
+        if ((try seen.getOrPut(page)).found_existing) {
+            try out.print("Latin Trent: page {s} repeats another page. Run `dkscripture fetch --latin -f`.\n", .{name});
+            return error.IncompleteBuild;
+        }
+        try parse.romanCatechism(arena, page, &candidates);
+    }
+    const candidates_path = try std.fmt.allocPrint(arena, "{s}/raw/latin/trent-candidates.tsv", .{data});
+    try Dir.cwd().writeFile(io, .{ .sub_path = candidates_path, .data = candidates.items });
+
+    // `rows` belongs to the caller, so it must grow with the caller's allocator.
+    const count = try verifiedTrent(gpa, rows, candidates.items, need.verified);
+    if (count.found * 100 < count.listed * need.percent_found) {
+        try out.print(
+            "Latin Trent: only {d} of {d} checked excerpts were found; the website's text has changed.\n",
+            .{ count.found, count.listed },
+        );
+        return error.IncompleteBuild;
+    }
+    try out.print("Latin Trent: {d} quotes ({d} of {d} checked excerpts found).\n", .{ count.added, count.found, count.listed });
+}
+
 // ----------------------------------------------------- the Latin CCC rows
 
 /// What the Latin pages must yield before they are used. The Catechism has
@@ -148,12 +238,12 @@ pub fn addCcc(gpa: Allocator, io: Io, data: []const u8, rows: *std.ArrayList(u8)
     const arena = arena_state.allocator();
 
     const dir = try std.fmt.allocPrint(arena, "{s}/raw/latin/ccc", .{data});
-    const index = try readPage(arena, io, dir, ccc_index, isCccIndex, out);
+    const index = try readPage(arena, io, "Latin CCC", dir, ccc_index, isCccIndex, out);
 
     var found: parse.Quotes = .empty;
     var reader: parse.Ccc = .{ .latin = true };
     for (try cccPageNames(arena, index)) |name| {
-        const page = try readPage(arena, io, dir, name, isCccPage, out);
+        const page = try readPage(arena, io, "Latin CCC", dir, name, isCccPage, out);
         try reader.page(arena, page, &found);
     }
     if (reader.found < need.paragraphs) {
@@ -169,17 +259,17 @@ pub fn addCcc(gpa: Allocator, io: Io, data: []const u8, rows: *std.ArrayList(u8)
     try out.print("Latin CCC: {d} of {d} quotes.\n", .{ count.paired, count.english });
 }
 
-fn readPage(arena: Allocator, io: Io, dir: []const u8, name: []const u8, check: *const fn ([]const u8) bool, out: *Io.Writer) ![]u8 {
+fn readPage(arena: Allocator, io: Io, source: []const u8, dir: []const u8, name: []const u8, check: *const fn ([]const u8) bool, out: *Io.Writer) ![]u8 {
     const p = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
     const body = Dir.cwd().readFileAlloc(io, p, arena, .limited(50_000_000)) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => {
-            try out.print("Latin CCC: page {s} is missing. Run `dkscripture fetch --latin`.\n", .{name});
+            try out.print("{s}: page {s} is missing. Run `dkscripture fetch --latin`.\n", .{ source, name });
             return error.IncompleteBuild;
         },
     };
     if (!check(body)) {
-        try out.print("Latin CCC: page {s} is damaged. Run `dkscripture fetch --latin`.\n", .{name});
+        try out.print("{s}: page {s} is damaged. Run `dkscripture fetch --latin`.\n", .{ source, name });
         return error.IncompleteBuild;
     }
     return body;
@@ -201,10 +291,19 @@ pub fn fetch(gpa: Allocator, io: Io, data: []const u8, force: bool, runner: anyt
         .{ .url = vulgate_url, .name = "vulgate.zip", .check = isZip },
     }, force, runner);
 
-    runner.note("Latin Roman Catechism: 1851 printing, scanned text (archive.org)...\n");
-    _ = try download(gpa, io, dir, &.{
-        .{ .url = trent_url, .name = "trent.txt", .check = isTrentText },
-    }, force, runner);
+    runner.note(
+        \\Latin Roman Catechism (Biblia Clerus, clerus.org).
+        \\  The text comes from a 1989 edition, which may have its own rights.
+        \\  This download is for your own use; do not redistribute it.
+        \\
+    );
+    const trent_dir = try std.fmt.allocPrint(arena, "{s}/trent", .{dir});
+    try Dir.cwd().createDirPath(io, trent_dir);
+    var trent_items: [trent_pages.len]Item = undefined;
+    for (trent_pages, &trent_items) |name, *item| {
+        item.* = .{ .url = try std.fmt.allocPrint(arena, "{s}{s}", .{ trent_base, name }), .name = name, .check = isTrentPage };
+    }
+    _ = try download(gpa, io, trent_dir, &trent_items, force, runner);
 
     runner.note(
         \\Latin Catechism of the Catholic Church (vatican.va).
@@ -249,13 +348,9 @@ test "latin: wrong or cut-off downloads are recognised" {
     try testing.expect(isZip("PK\x03\x04 data PK\x05\x06"));
     try testing.expect(!isZip("PK\x03\x04 cut off"));
     try testing.expect(!isZip("<html>Service unavailable</html>"));
-    const trent = try testing.allocator.alloc(u8, 1_200_000);
-    defer testing.allocator.free(trent);
-    @memset(trent, ' ');
-    @memcpy(trent[100..108], "PAROCHOS");
-    try testing.expect(isTrentText(trent));
-    try testing.expect(!isTrentText(trent[0 .. trent.len - 1]));
-    try testing.expect(!isTrentText("PAROCHOS"));
+    try testing.expect(isTrentPage("<html>Catechismus Romanus</HTML>\n"));
+    try testing.expect(!isTrentPage("<html>Catechismus Romanus"));
+    try testing.expect(!isTrentPage("<html>Service unavailable</html>"));
     try testing.expect(isCccIndex("<HTML><a href=\"p2_lt.htm\">x</a></HTML>\n"));
     try testing.expect(!isCccIndex("<html>no links</html>"));
     try testing.expect(isCccPage("<html>Catechismus catechism_lt</html>"));
@@ -314,4 +409,58 @@ test "a damaged or incomplete latin ccc is refused" {
     try addCcc(testing.allocator, testing.io, data, &rows, "x\tdr\tlove\tR\tt\n", &w, small);
     try testing.expectEqual(@as(usize, 0), rows.items.len);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "dkscripture fetch") != null);
+}
+
+test "only checked latin trent text is kept" {
+    const good = "Catechismus Romanus 100\tBeati misericordes, quoniam misericordiam consequentur.";
+    const changed = "Catechismus Romanus 100\tBeati misericordes, quoniam misericordiam consequentnr.";
+    const unlisted = "Catechismus Romanus 101\tOrare sine intermissione.";
+    const no_topic = "Catechismus Romanus 102\tAbram habitavit ibi.";
+    const verified = "# a note\n" ++ fingerprint(good) ++ "\r\n" ++ fingerprint(no_topic) ++ "\n";
+
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(testing.allocator);
+    const count = try verifiedTrent(testing.allocator, &rows, changed ++ "\n" ++ good ++ "\n" ++ good ++ "\n" ++ unlisted ++ "\n" ++ no_topic ++ "\n", verified);
+    try testing.expectEqual(@as(usize, 2), count.listed);
+    try testing.expectEqual(@as(usize, 2), count.found);
+    try testing.expectEqual(@as(usize, 1), count.added);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rows.items, "\n"));
+    try testing.expect(std.mem.indexOf(u8, rows.items, "\ttrent\tmercy\t" ++ good ++ "\n") != null);
+}
+
+test "latin trent needs every page and most checked excerpts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const data = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDirPath(testing.io, "raw/latin/trent");
+    for (trent_pages) |name| {
+        var content: [96]u8 = undefined;
+        const page = try std.fmt.bufPrint(&content, "<html>Catechismus Romanus<hr>{s}<hr></html>", .{name});
+        var p: [64]u8 = undefined;
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = try std.fmt.bufPrint(&p, "raw/latin/trent/{s}", .{name}), .data = page });
+    }
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(testing.allocator);
+    var log: [2048]u8 = undefined;
+    var w = Io.Writer.fixed(&log);
+
+    try addTrent(testing.allocator, testing.io, data, &rows, &w, .{ .verified = "" });
+    // A checked excerpt is no longer on the pages.
+    const listed = fingerprint("gone");
+    try testing.expectError(error.IncompleteBuild, addTrent(testing.allocator, testing.io, data, &rows, &w, .{ .verified = &listed }));
+    // One page saved under another's name.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/latin/trent/dqu.htm", .data = "<html>Catechismus Romanus<hr>dqt.htm<hr></html>" });
+    try testing.expectError(error.IncompleteBuild, addTrent(testing.allocator, testing.io, data, &rows, &w, .{ .verified = "" }));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "repeats another page") != null);
+    // A damaged page, then a missing one.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "raw/latin/trent/dqu.htm", .data = "<html>Service unavailable</html>" });
+    try testing.expectError(error.IncompleteBuild, addTrent(testing.allocator, testing.io, data, &rows, &w, .{ .verified = "" }));
+    try tmp.dir.deleteFile(testing.io, "raw/latin/trent/dqu.htm");
+    try testing.expectError(error.IncompleteBuild, addTrent(testing.allocator, testing.io, data, &rows, &w, .{ .verified = "" }));
+}
+
+test "latin trent allows only a few changed excerpts" {
+    try testing.expectEqual(@as(usize, 99), (TrentRequirements{}).percent_found);
+    try testing.expect(std.mem.count(u8, verified_trent, "\n") > 500);
 }

@@ -41,6 +41,8 @@ pub fn build(b: *std.Build) void {
     root.addAnonymousImport("words_of_christ.tsv", .{ .root_source_file = b.path("data/words_of_christ.tsv") });
     // The Latin Bible, and how its verses pair with the English (vulgate.zig).
     root.addAnonymousImport("quotes-la.tsv", .{ .root_source_file = b.path("data/quotes-la.tsv") });
+    // Fingerprints of the checked Latin Trent excerpts (see latin.zig).
+    root.addAnonymousImport("latin_trent_verified.txt", .{ .root_source_file = b.path("data/latin_trent_verified.txt") });
     root.addAnonymousImport("vulgate_map.tsv", .{ .root_source_file = b.path("data/vulgate_map.tsv") });
     const exe = b.addExecutable(.{
         .name = "dkscripture",
@@ -148,7 +150,7 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, step: *std.Build.Ste
     latin_topic.expectStdOutMatch("(Vulgata Clementina)");
     const latin_all = cli(b, exe, step, &.{ "all", "--latin", "--no-color" }, 0);
     latin_all.expectStdOutMatch("(Vulgata Clementina)");
-    latin_all.expectStdOutMatch("Catechism of the Council of Trent is not available in Latin yet.");
+    latin_all.expectStdOutMatch("No Catechism of the Council of Trent quotes in Latin yet.");
     latin_all.expectStdOutMatch("No Catechism of the Catholic Church quotes in Latin yet.");
     cli(b, exe, step, &.{ "--latin", "ccc" }, 1).expectStdErrMatch("dkscripture fetch --latin");
     // A failure leaves stdout empty, so a script cannot take it for a quote.

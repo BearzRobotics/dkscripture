@@ -496,6 +496,68 @@ fn considerTrent(gpa: Allocator, out: *Quotes, s: []const u8, known: *std.String
     try addQuote(gpa, out, ref, clipped);
 }
 
+// --------------------------------------------- the Roman Catechism in Latin
+
+/// The first numbered section of the Catechism. Lower numbers belong to a
+/// letter of 1761 printed before it.
+const first_section = 100;
+
+/// Excerpts from one Biblia Clerus page of the Latin Roman Catechism, as
+/// `Catechismus Romanus N<TAB>text` lines: the opening sentences of each
+/// paragraph of section N. Headings are a modern editor's and are left out.
+///
+/// The text has scanning errors, so these are only candidates: latin.zig keeps
+/// the ones that were checked against old printings.
+pub fn romanCatechism(gpa: Allocator, html: []const u8, out: *Quotes) !void {
+    // The text lies between the first and last horizontal rules.
+    const first = std.ascii.findIgnoreCase(html, "<hr>") orelse return;
+    var end = first + 4;
+    while (std.ascii.findIgnoreCasePos(html, end + 1, "<hr>")) |next| end = next;
+    const body = html[first + 4 .. @max(first + 4, end)];
+
+    var section: u32 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        if (body[i] != '<') continue;
+        const rest = body[i..];
+        if (std.ascii.startsWithIgnoreCase(rest, "<br")) {
+            try romanExcerpt(gpa, body[start..i], section, out);
+            start = i;
+        } else if (std.ascii.startsWithIgnoreCase(rest, "<h") and rest.len > 2 and std.ascii.isDigit(rest[2])) {
+            try romanExcerpt(gpa, body[start..i], section, out);
+            const close = std.ascii.findIgnoreCasePos(body, i, "</h") orelse break;
+            i = std.mem.indexOfScalarPos(u8, body, close, '>') orelse break;
+            start = i + 1;
+        } else if (std.ascii.startsWithIgnoreCase(rest, "<b>")) {
+            const close = std.ascii.findIgnoreCasePos(body, i, "</b>") orelse continue;
+            const number = std.mem.trim(u8, body[i + 3 .. close], " \r\n\t");
+            const n = std.fmt.parseInt(u32, number, 10) catch continue;
+            try romanExcerpt(gpa, body[start..i], section, out);
+            section = n;
+            i = close + 3;
+            start = i + 1;
+        }
+    }
+    try romanExcerpt(gpa, body[@min(start, body.len)..], section, out);
+}
+
+fn romanExcerpt(gpa: Allocator, html: []const u8, section: u32, out: *Quotes) !void {
+    if (section < first_section) return;
+    const text = (try htmlToText(gpa, html)) orelse return;
+    defer gpa.free(text);
+    if (text.len < 120 or !std.ascii.isUpper(text[0])) return;
+    const clipped = clipOutsideQuotes(text, 120, 650) orelse return;
+    // Anything else is a modern citation, a stray mark or a misreading.
+    for (clipped) |c| {
+        if (!(std.ascii.isAlphabetic(c) or c == ' ' or std.mem.indexOfScalar(u8, ",.;:?!'-()\"", c) != null)) return;
+    }
+    if (hasOcrDamage(clipped)) return;
+    const ref = try std.fmt.allocPrint(gpa, "Catechismus Romanus {d}", .{section});
+    defer gpa.free(ref);
+    try addQuote(gpa, out, ref, clipped);
+}
+
 // ----------------------------------------------------------------------- CCC
 
 /// All page file names (`__P2.HTM`, ...) linked from the table of contents.
@@ -1269,6 +1331,41 @@ test "latin ccc: a shortened paragraph does not stop inside guillemets" {
         "<p><b>7</b> " ++ first ++ " Dixit: &laquo; Eamus. " ++ Repeated("Et sic porro. ", 60).text ++ "&raquo;</p>",
         "CCE \u{a7}7\t" ++ first ++ "\n",
     );
+}
+
+test "roman catechism: opening sentences under their section number" {
+    const first = "Haec est prima sententia ficta quae satis longa est ut tamquam exemplum servari possit in hac probatione parvula quae nunc fit.";
+    const second = "Haec est altera sententia ficta, quae item satis longa est ut tamquam exemplum alterum in hac probatione parvula servetur.";
+    var out: Quotes = .empty;
+    defer out.deinit(std.testing.allocator);
+    try romanCatechism(std.testing.allocator, "<title>x</title>" ++ first ++ "<hr><b>8</b><br>" ++ first ++
+        "<br><h2><a href=x>TITULUS FICTUS</a></h2><a name=a><b>100</b><br> " ++ first ++ "<br><br>" ++ second ++
+        "<h2><a href=x>Titulus alter</a></h2>Brevis.<br><b>101</b><br>" ++ second ++ "<hr><center>" ++ first, &out);
+    try std.testing.expectEqualStrings(
+        "Catechismus Romanus 100\t" ++ first ++ "\nCatechismus Romanus 100\t" ++ second ++ "\nCatechismus Romanus 101\t" ++ second ++ "\n",
+        out.items,
+    );
+}
+
+test "roman catechism: citations and stray marks are refused" {
+    // Long enough on its own, so only the ending can get a sample refused.
+    const start = "Haec est sententia ficta quae satis longa est ut tamquam exemplum servari possit in hac probatione parvula " ++
+        "quae nunc fit et mox finietur";
+    comptime std.debug.assert(start.len >= 120);
+    {
+        var out: Quotes = .empty;
+        defer out.deinit(std.testing.allocator);
+        try romanCatechism(std.testing.allocator, "<hr><b>100</b><br>" ++ start ++ " bene.<hr>", &out);
+        try std.testing.expectEqualStrings("Catechismus Romanus 100\t" ++ start ++ " bene.\n", out.items);
+    }
+    for ([_][]const u8{ " cf. Mt 5,3 notata.", " | signata.", " /it signata.", " ; signata.", " \"aperta." }) |end| {
+        var out: Quotes = .empty;
+        defer out.deinit(std.testing.allocator);
+        const html = try std.mem.concat(std.testing.allocator, u8, &.{ "<hr><b>100</b><br>", start, end, "<hr>" });
+        defer std.testing.allocator.free(html);
+        try romanCatechism(std.testing.allocator, html, &out);
+        try std.testing.expectEqualStrings("", out.items);
+    }
 }
 
 test "numbered lists are not paragraphs" {

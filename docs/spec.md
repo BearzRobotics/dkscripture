@@ -1,7 +1,6 @@
 # dkscripture spec: `--latin`
 
-Status (2026-11-26): **the Latin Bible and the Latin CCC are implemented.**
-Latin Trent is **blocked on a clean source text.**
+Status: **the Latin Bible, Trent and CCC are implemented.**
 
 Latin CCC (`src/latin.zig`, `parse.Ccc` with `latin = true`):
 - Built only on the user's machine; never committed or built in.
@@ -13,12 +12,23 @@ Latin CCC (`src/latin.zig`, `parse.Ccc` with `latin = true`):
   better shifted. On the build of 2026-11-26, 1818 of 1844 quotes paired.
 - References read `CCE §n`.
 
-Latin Trent: in the 1851 scan, 13% of words in the question sections are not in
-a list made from the Vulgate and words repeated in the scan, a mix of errors and
-rare forms. At least 1.1% look like typical misreadings (c for e). Errors cannot
-be reliably told from valid Latin, so it is not shown. To unblock: a typed
-transcription, a much better scan, or a Latin spelling dictionary plus a way to
-check against a second independent scan.
+Latin Trent (`parse.romanCatechism`, `latin.verifiedTrent`), download-only:
+- Source: 27 pages of Biblia Clerus, which credits the 1989 Rodriguez edition
+  (Libreria Editrice Vaticana and University of Navarra). Rights in that edition
+  are unconfirmed, so no text is committed. Sections below 100 (a 1761 letter)
+  and all headings are skipped.
+- Candidates: the opening sentences (120-650 bytes) of each paragraph that has
+  only plain letters and punctuation.
+- Approval (`tools/verify_latin_trent.py`): every 3-word run must occur in scans
+  from at least 2 publication years. On 2026-11-26, with 53 archive.org text
+  files from 37 years, 552 of 1061 candidates passed; 272 matched a topic.
+- `data/latin_trent_verified.txt` holds SHA-256 fingerprints of
+  "reference<TAB>text". Anything not listed is never shown.
+- Needs all 27 pages, whole and distinct, and 99% of listed excerpts.
+- Limits: punctuation and capitals are not checked, some spelling differences
+  are ignored (j/i, y/i, ae/e and a few more), and printings that copied each
+  other can share a mistake.
+- An 1851 scan was tried first and rejected as too error-ridden.
 
 How the Bible works (`src/vulgate.zig`):
 - `data/quotes-la.tsv` is built in. Each row copies the id and topics of an
@@ -58,77 +68,29 @@ How the Bible works (`src/vulgate.zig`):
 
 ## Sources and rights
 
-| Source | Latin text | Rights | Ship in the program? |
+| Source | Latin text | Rights | In the repository and program? |
 |---|---|---|---|
 | Bible | Clementine Vulgate, eBible.org `latVUC` | Public domain (stated in the download) | Yes |
-| Trent | *Catechismus ad parochos*, 1851 printing, archive.org `bub_gb_Ay1MAAAAYAAJ` | 1566 text, public domain | Yes, after checking the scan's added matter (below) |
-| CCC | *Catechismus Catholicae Ecclesiae*, editio typica (1997), vatican.va `archive/catechism_lt/` | **Copyright Libreria Editrice Vaticana. Not public domain.** | No, unless permission is obtained |
+| Trent | Roman Catechism, clerus.org (1989 edition) | 1566 text is public domain; rights in the 1989 edition are unconfirmed | No: download-only; only fingerprints are kept |
+| CCC | Editio typica (1997), vatican.va `archive/catechism_lt/` | Copyright Libreria Editrice Vaticana | No: download-only |
 
-The vatican.va Latin index page is marked "Copyright © Libreria Editrice
-Vaticana", as are the English pages. This spec treats the CCC as copyrighted
-unless there is written permission or another authoritative basis.
+The vatican.va pages are marked "Copyright (c) Libreria Editrice Vaticana".
+The CCC, English and Latin, is treated as copyrighted unless there is written
+permission or another authoritative basis. Download-only limits distribution;
+it does not by itself settle personal-use rights.
 
-**CCC rule (adopted: the owner asked for the download option, 2026-11-26):**
-Latin CCC is available only after the user downloads it to their own machine
-with `fetch --latin`. It is not committed or compiled in. This does not by
-itself settle personal-use rights. The English CCC follows the same rule: it is not
-committed or compiled in, and users get it with `fetch`.
-
-## Prerequisites (all done, 2026-11-26)
-1. Book names are correct (BIB-01), so English and Latin verses can be matched.
-2. An incomplete build no longer overwrites a database (FET-03). The Latin
-   build must follow the same rule.
-3. History is saved on a fresh install (CLI-01).
-
-## Requirements
-
-### Data
-- Latin has its own database, `quotes-la.tsv`, in the same five-column format,
-  with the same version line.
-  A user-built copy in the data directory takes priority, as for English.
-- **Bible:** the source is one verse per line (`JOH 3:16 text`). Map its 73
-  book codes to the English book names, so references and topics line up. In a
-  trial comparison, 23 of 35,771 English verse numbers had no Latin
-  counterpart (22 in Psalms), and Psalms had 48 Latin-only numbers. These need
-  a reviewed exception table; matching numbers alone do not prove matching text.
-- The source marks some passages with `[` `]`; decide whether to strip them.
-- **Topics:** the English keyword stems do not work on Latin. Bible and CCC rows
-  take the topics of the English row with the same verse or paragraph number.
-  A Latin row with no English counterpart is omitted.
-- **Trent:** paragraph numbers cannot be relied on to match the English OCR.
-  Either add Latin topic stems or build a reviewed section mapping.
-- **Trent OCR:** a sample of the 1851 scan was largely clean, with some errors
-  (e.g. `confirmalionem`, `sludio`). Another scan (1871) was much worse.
-  Editorial headings, question titles and footnotes must be removed. Only the
-  catechism text itself may be used, not the later editor's added matter.
-- **CCC:** the Latin HTML differs completely from the English
-  (`<p align="left"><b>27</b> text`, with quotations in following
-  `<blockquote>` elements). It needs its own parser, which must keep those
-  continuations.
-
-### Behaviour
-- Topic titles stay in English at first.
-- References identify the source: e.g. `Ioannes 3:16 (Vulgata Clementina)`.
-- Never substitute English silently. If a source has no Latin data, say so and
-  say how to get it.
-- Random weighting stays Bible 50%, each catechism 25%, among the sources that
-  have Latin data for the chosen topic.
-- Recent history: a verse seen in one language counts as seen in the other, so
-  ids must be based on source and verse or paragraph, not on the text.
-- Words of Christ in red: English now uses `data/words_of_christ.tsv`, which
-  lists exact English words. Latin needs its own table with the same verse keys
-  and Latin words. A verse not listed is shown without red.
-- Output must display `æ`, `œ` and other UTF-8 correctly and wrap by character.
-
-## Acceptance tests
-- John 3:16 and 1 Corinthians 13:4 resolve to the right Latin text.
-- Every book code maps to exactly one English book.
-- A fixture for each new parser, including a CCC paragraph with a blockquote
-  and a Trent page with a footnote and a running header.
-- `--latin` with missing Latin data gives a clear message and a nonzero exit.
-- English output is unchanged by the addition.
+## Behaviour
+- Latin has its own database, `quotes-la.tsv`, in the same format and with the
+  same version line as the English one. A user-built copy takes priority.
+- Topic titles stay in English. Book names in Bible references are Latin.
+- English is never substituted. A source without Latin data says how to get it.
+- Random weighting stays Bible 2 to 1 against each catechism, among the sources
+  that have Latin quotes for the topic.
+- History is shared between languages for the Bible and the CCC (same ids).
+  Latin Trent has its own ids, as its excerpts do not match English ones.
+- No red letters in Latin yet. That needs its own checked table.
 
 ## Open decisions
-1. Will permission be sought for the CCC?
-2. Latin or English topic titles and book names?
+1. Will permission be sought for the CCC, or for the 1989 Trent edition?
+2. Latin topic titles?
 3. Should `--latin` ever show both languages together? (Not in this spec.)

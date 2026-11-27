@@ -104,8 +104,8 @@ const usage =
     \\                                 database. The Bible and Trent are built in;
     \\                                 the Catechism of the Catholic Church needs this
     \\  dkscripture --latin [...]      show quotes in Latin: the Bible is built in;
-    \\                                 the CCC needs `fetch` and `fetch --latin`
-    \\                                 (Trent is not available in Latin)
+    \\                                 Trent needs `fetch --latin`; the CCC needs
+    \\                                 `fetch` and then `fetch --latin`
     \\  dkscripture fetch --latin [-f] download the Latin source texts and rebuild
     \\                                 the Latin database
     \\  dkscripture build              rebuild the quote database from saved sources
@@ -576,10 +576,10 @@ fn missingNotes(out: *Io.Writer, missing: [sources.len]bool, language: Language)
         if (!is_missing) continue;
         // Never substitute English without saying so.
         if (language == .latin) {
-            if (s.kind == .ccc) {
-                try out.print("  No {s} quotes in Latin yet. To get them, run: dkscripture fetch, then dkscripture fetch --latin\n", .{s.name});
-            } else {
-                try out.print("  {s} is not available in Latin yet.\n", .{s.name});
+            switch (s.kind) {
+                .ccc => try out.print("  No {s} quotes in Latin yet. To get them, run: dkscripture fetch, then dkscripture fetch --latin\n", .{s.name}),
+                .trent => try out.print("  No {s} quotes in Latin yet. To get them, run: dkscripture fetch --latin\n", .{s.name}),
+                else => try out.print("  {s} is not available in Latin yet.\n", .{s.name}),
             }
             continue;
         }
@@ -1241,6 +1241,8 @@ test "the built-in database holds nothing from the Catechism of the Catholic Chu
     try testing.expect(std.mem.indexOf(u8, embedded_quotes, "CCC \u{a7}") == null);
     try testing.expect(std.mem.indexOf(u8, embedded_latin, "\tccc\t") == null);
     try testing.expect(std.mem.indexOf(u8, embedded_latin, "CCE \u{a7}") == null);
+    // Nor is the Latin Roman Catechism, which is download-only too.
+    try testing.expect(std.mem.indexOf(u8, embedded_latin, "Catechismus Romanus") == null);
 }
 
 test "missing sources say how to get them" {
